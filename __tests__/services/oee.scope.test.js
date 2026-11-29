@@ -71,11 +71,10 @@ describe('scopeViaMachine', () => {
   });
 });
 
-/* Factory no longer reads oee_hourly at all. Averaging it read 0% — an hour
-   with nothing made has no performance — while the OEE Dashboard showed the
-   real figure for the same plant. Factory now uses that screen's own totals. */
+/* Factory derives OEE from its production totals and the same cycle and
+   quality factors as the OEE Dashboard. */
 describe('Factory dashboard', () => {
-  const totalsQuery = () => mockDb.calls().find(c => /machine_current_job/.test(c.text) && /FROM production_hourly/.test(c.text));
+  const factorsQuery = () => mockDb.calls().find(c => /WITH cycle AS/.test(c.text));
 
   test('prices energy at the tariff set on Master → Energy Tariff, as the Energy screen does', async () => {
     // it read only company_settings, which that page never writes
@@ -91,17 +90,19 @@ describe('Factory dashboard', () => {
     expect(oeeQuery()).toBeUndefined();
   });
 
-  test('uses the OEE Dashboard\'s machine totals, scoped to the company', async () => {
+  test('loads company-scoped OEE factors without reading telemetry or production a second time', async () => {
     await runCapturingSql(factorySvc.getFactoryDashboard, req());
-    const q = totalsQuery();
+    const q = factorsQuery();
     expect(q).toBeTruthy();
-    expect(q.text).toMatch(/JOIN machines m ON m\.id = ph\.machine_id AND m\.company_id = \$1/);
-    expect(q.params[0]).toBe(4);
+    expect(q.text).toMatch(/mcj\.company_id = \$1/);
+    expect(q.text).toMatch(/JOIN machines qm ON qm\.id = q\.machine_id AND qm\.company_id = \$1/);
+    expect(q.text).not.toMatch(/telemetry_raw|production_hourly/);
+    expect(q.params).toEqual([4, win.day]);
   });
 
   test('a machine filter still reaches the OEE figures', async () => {
     await runCapturingSql(factorySvc.getFactoryDashboard, req({ machine_id: '7' }));
-    expect(totalsQuery().params).toContain(7);
+    expect(factorsQuery().params).toEqual([4, win.day, 7]);
   });
 
   test('every query binds exactly the parameters it references', async () => {

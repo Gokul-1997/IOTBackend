@@ -40,6 +40,10 @@ async function sendPdf(res, req, title, filename, rows) {
 }
 const { current: readAuthorization } = require('../lib/read-scope');
 
+// Live screens still get socket updates every second. Share only the
+// short HTTP snapshot while several browsers open or rotate the same page.
+const LIVE_SNAPSHOT_TTL = 2;
+
 /**
  * A dashboard's answer, shared by everyone in the company who asks for the
  * same filters at about the same time (see cache.js): worked out once, not
@@ -67,13 +71,14 @@ async function keyParams(name, req) {
 ===================================================== */
 exports.dashboard = async (req, res) => {
   try {
-
-    const data = await svc.dashboard(effectivePlantId(req.user), req.user.company_id, parseFleetPage(req.query));
-
-    return res.json({
-      status: "success",
-      ...data
-    });
+    const plantId = effectivePlantId(req.user);
+    const page = parseFleetPage(req.query);
+    const body = await dashCache.json('live-dashboard', req.user.company_id,
+      { plantId, ...page }, LIVE_SNAPSHOT_TTL, async () => ({
+        status: 'success',
+        ...await svc.dashboard(plantId, req.user.company_id, page)
+      }));
+    return res.type('application/json').send(body);
 
   } catch (err) {
     if (err.status && err.status < 500) return res.status(err.status).json({ status: 'error', message: err.message });
@@ -148,8 +153,12 @@ exports.machineMeter = (req, res) => sendMeter(res, {
    GET /dashboard/live */
 exports.liveMachines = async (req, res) => {
   try {
-    const data = await fleetMachines(req.user.company_id, effectivePlantId(req.user));
-    return res.json({ status: 'success', data });
+    const plantId = effectivePlantId(req.user);
+    const body = await dashCache.json('live-machine-switcher', req.user.company_id,
+      { plantId }, LIVE_SNAPSHOT_TTL, async () => ({
+        status: 'success', data: await fleetMachines(req.user.company_id, plantId)
+      }));
+    return res.type('application/json').send(body);
   } catch (err) {
     if (err.status && err.status < 500) return res.status(err.status).json({ status: 'error', message: err.message });
     console.error('Live machines error:', err);

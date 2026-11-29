@@ -66,13 +66,15 @@ test('an OEE export contains every machine, while the API page still holds at mo
 });
 
 test('Factory overnight quality keeps the shift starting day rather than the following day', async () => {
-  await oee.machineTotals({ companyId: 4, start: '2026-10-28T08:00:00+05:30',
-    end: '2026-10-29T08:00:00+05:30', qualityDays: { from: '2026-10-28', to: '2026-10-28' } });
+  await oee.machineFactors({ companyId: 4, machineId: 7, shiftId: 2, day: '2026-10-28' });
   const { text, params } = mockDb.calls()[0];
-  expect(params.slice(-2)).toEqual(['2026-10-28', '2026-10-28']);
-  expect(text).toContain('q.shift_date >= $4::date');
-  expect(text).toContain('q.shift_date <= $5::date');
+  expect(params).toEqual([4, '2026-10-28', 7, 2]);
+  expect(text).toContain('q.shift_date >= $2::date');
+  expect(text).toContain('q.shift_date <= $2::date');
+  expect(text).toContain('q.machine_id = $3');
+  expect(text).toContain('q.shift_id = $4');
   expect(text).toContain("(q.shift_date + qs.start_time) AT TIME ZONE 'Asia/Kolkata' <= NOW()");
+  expect(text).not.toMatch(/telemetry_raw|production_hourly|machine_alarms|downtime_events/);
 });
 
 test('Hourly OEE bounds missing-shift rows and keeps old NULL owners without leaking explicit foreign owners', async () => {

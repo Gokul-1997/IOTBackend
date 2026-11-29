@@ -72,52 +72,30 @@ exports.getFactoryDashboard = async (req) => {
          LEFT JOIN energy_settings  es ON es.company_id = c.company_id AND es.machine_id IS NULL`, [companyId]
     ),
 
-    /* live machine states: running / idle / breakdown / offline
-     *
-     * The LOOKBACK bound is load-bearing, not cosmetic. telemetry_raw is a
-     * Timescale hypertable with ~180 chunks covering months of data; without
-     * a received_at predicate the planner cannot prune chunks, so this
-     * DISTINCT ON walks every chunk. Measured against production: unbounded
-     * had not finished after 227 seconds, bounded returns in ~20ms.
-     *
-     * Filter by the same 60-second freshness limit before selecting the
-     * latest row. An older row cannot win for a fresh machine, and the
-     * dashboard counts a machine without a fresh row as offline.
-     *
-     * offline is derived rather than counted so the four states are mutually
-     * exclusive and always sum to total. Counting it separately meant a
-     * machine that was both stale and alarmed landed in breakdown AND
-     * offline, and the numbers on the card did not add up. */
+    /* Use the machine/time index to take one fresh row per active machine.
+       The 60-second bound prunes old Timescale chunks. The left join includes
+       machines without a fresh reading so the state counts still sum to total. */
     db.query(`
-      WITH latest AS (
-        SELECT DISTINCT ON (t.machine_id)
-               t.machine_id, t.machine_status, t.alarm, t.received_at
-        FROM telemetry_raw t
-        JOIN machines m ON m.id = t.machine_id
-        WHERE m.company_id = $1 AND t.company_id = $1 AND m.is_active${plantSql('m.id')}
-          AND t.received_at > NOW() - INTERVAL '60 seconds'
-          AND t.received_at <= NOW()
-          ${machineId ? 'AND t.machine_id = $2' : ''}
-        ORDER BY t.machine_id, t.received_at DESC
-      ),
-      counted AS (
-        SELECT
-          COUNT(*) FILTER (WHERE alarm IS TRUE)::int AS breakdown,
-          COUNT(*) FILTER (WHERE alarm IS NOT TRUE AND machine_status = 'RUNNING')::int AS running,
-          COUNT(*) FILTER (WHERE alarm IS NOT TRUE AND machine_status = 'IDLE')::int    AS idle
-        FROM latest
+      WITH counted AS (
+        SELECT COUNT(*)::int AS total,
+               COUNT(*) FILTER (WHERE live.alarm IS TRUE)::int AS breakdown,
+               COUNT(*) FILTER (WHERE live.alarm IS NOT TRUE AND live.machine_status = 'RUNNING')::int AS running,
+               COUNT(*) FILTER (WHERE live.alarm IS NOT TRUE AND live.machine_status = 'IDLE')::int AS idle
+        FROM machines m
+        LEFT JOIN LATERAL (
+          SELECT t.machine_status, t.alarm
+          FROM telemetry_raw t
+          WHERE t.company_id = $1 AND t.machine_id = m.id
+            AND t.received_at > NOW() - INTERVAL '60 seconds'
+            AND t.received_at <= NOW()
+          ORDER BY t.received_at DESC LIMIT 1
+        ) live ON true
+        WHERE m.company_id = $1 AND m.is_active${plantSql('m.id')}
+          ${machineId ? 'AND m.id = $2' : ''}
       )
-      SELECT
-        tot.total,
-        c.running,
-        c.idle,
-        c.breakdown,
-        (tot.total - c.running - c.idle - c.breakdown)::int AS offline
-      FROM counted c
-      CROSS JOIN (
-        SELECT COUNT(*)::int AS total FROM machines
-        WHERE company_id = $1 AND is_active${plantSql('id')} ${machineId ? 'AND id = $2' : ''}
-      ) tot`,
+      SELECT c.total, c.running, c.idle, c.breakdown,
+             (c.total - c.running - c.idle - c.breakdown)::int AS offline
+      FROM counted c`,
       machineId ? [companyId, machineId] : [companyId]
     ),
 
@@ -276,9 +254,8 @@ exports.getFactoryDashboard = async (req) => {
     [companyId, win.day, asOf.toISOString(), ...(machineId ? [machineId] : [])]
   );
 
-  const [machineTotals, downtimeRes, alarmRes, monthRes] = await Promise.all([
-    oeeSvc.machineTotals({ companyId, machineId, shiftId: win.shift?.id || null, start: eventStart, end: eventEnd,
-      qualityDays: { from: win.day, to: win.day } }),
+  const [machineFactors, downtimeRes, alarmRes, monthRes] = await Promise.all([
+    oeeSvc.machineFactors({ companyId, machineId, shiftId: win.shift?.id || null, day: win.day }),
     db.query(`
       SELECT COALESCE(r.name,'Unclassified') AS reason,
              COALESCE(r.category,'UNPLANNED') AS category,
@@ -313,7 +290,7 @@ exports.getFactoryDashboard = async (req) => {
     total.hours += 1;
     totalsByMachine.set(row.machine_id, total);
   }
-  const derived = machineTotals.map(row => oeeSvc.deriveOee({
+  const derived = machineFactors.map(row => oeeSvc.deriveOee({
     ...row, ...(totalsByMachine.get(row.machine_id) || { produced: 0, run_seconds: 0, idle_seconds: 0, hours: 0 })
   }, oeeSvc.DEFAULT_THRESHOLDS));
   const fleet = oeeSvc.fleetOee(derived, oeeSvc.DEFAULT_THRESHOLDS);

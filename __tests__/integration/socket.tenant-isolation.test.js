@@ -38,10 +38,12 @@ const USERS = {
 };
 let companyGrants = [];
 let raceReads = 0;
-const db = { query: async (sql, [id, ids, plantId]) => ({ rows: sql.includes('FROM company_permissions')
-  ? companyGrants.map(permission_key => ({ permission_key })) : sql.includes('FROM machines')
-  ? (ids || []).filter(machineId => ({ 101: 4, 102: 4, 201: 5 })[machineId] === id && (plantId == null || ({101: 11, 102: 12})[machineId] === plantId)).map(id => ({ id }))
-  : USERS[id] ? [{ ...USERS[id], ...(id === 9 && ++raceReads > 1 ? { auth_revision: '1' } : {}) }] : [] }) };
+const db = { query: async (sql, [id]) => {
+  if (sql.includes('FROM machines')) throw new Error('Subscriptions must use current machine placement');
+  return { rows: sql.includes('FROM company_permissions')
+    ? companyGrants.map(permission_key => ({ permission_key }))
+    : USERS[id] ? [{ ...USERS[id], ...(id === 9 && ++raceReads > 1 ? { auth_revision: '1' } : {}) }] : [] };
+} };
 
 let httpServer, io, url;
 const clients = [];
@@ -51,7 +53,7 @@ beforeAll(done => {
   httpServer = http.createServer();
   io = new Server(httpServer);
   socketServer.attach(io, { db });
-  httpServer.listen(0, () => { url = `http://127.0.0.1:${httpServer.address().port}`; done(); });
+  httpServer.listen(0, '127.0.0.1', () => { url = `http://127.0.0.1:${httpServer.address().port}`; done(); });
 });
 afterAll(done => { for (const c of clients) c.close(); io.close(); httpServer.close(done); });
 
@@ -215,7 +217,13 @@ test('a machine moved to another plant stops reaching its old plant-bound subscr
   expect(await subscribe(first, [101])).toEqual({ ok: true });
   expect(await subscribe(admin, [101])).toEqual({ ok: true });
   socketServer.relay(io, JSON.stringify({ machine_id: 101, company_id: 4, plant_id: 11 }));
-  placement.upsert({ id: 101, company_id: 4, plant_id: 12, is_active: true });
+  const move = placement.begin(101);
+  expect(await subscribe(first, [101])).toEqual({ ok: false, code: 'FORBIDDEN' });
+  socketServer.relay(io, JSON.stringify({ machine_id: 101, company_id: 4, plant_id: 11 }));
+  await placement.finish(move, { query: async () => ({
+    rows: [{ id: 101, company_id: 4, plant_id: 12, is_active: true }]
+  }) });
+  expect(await subscribe(first, [101])).toEqual({ ok: false, code: 'FORBIDDEN' });
   socketServer.relay(io, JSON.stringify({ machine_id: 101, company_id: 4, plant_id: 12 }));
   placement.upsert({ id: 101, company_id: 4, plant_id: null, is_active: true });
   socketServer.relay(io, JSON.stringify({ machine_id: 101, company_id: 4, plant_id: null }));

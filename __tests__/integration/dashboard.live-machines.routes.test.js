@@ -10,6 +10,7 @@ const request = require('supertest');
 const express = require('express');
 
 jest.mock('../../src/db', () => require('../helpers/mockDb').mockDb);
+jest.mock('../../src/redis', () => require('../setup/fake-redis').createFakeRedis());
 jest.mock('../../src/middleware/auth.middleware', () => (req, _res, next) => {
   const plant = req.headers['x-plant'];
   req.user = {
@@ -30,6 +31,7 @@ jest.mock('../../src/middleware/access.middleware', () => key => {
 });
 
 const { mockDb, resetDb } = require('../helpers/mockDb');
+const redis = require('../../src/redis');
 
 function app() {
   const a = express();
@@ -43,7 +45,11 @@ const ROWS = [
   { machine_id: 31, machine_serial_no: 'Lathe 3', status: 'OFFLINE', alarm: false }
 ];
 
-beforeEach(resetDb);
+beforeEach(async () => {
+  resetDb();
+  redis.status = 'wait';
+  await redis.flushall();
+});
 
 test('every machine of the company by name, with its status now, in the Live Dashboard order', async () => {
   mockDb.queueResponse({ rows: ROWS });
@@ -78,6 +84,25 @@ test('someone kept to one plant gets that plant\'s machines; the company admin g
   const [plantUser, admin] = mockDb.calls();
   expect(plantUser.text).toMatch(/authorized_machine\.company_id = 4 AND authorized_machine\.plant_id = 3/);
   expect(admin.text).not.toMatch(/authorized_machine/);
+});
+
+test('a warm switcher cache is shared only within the same company and plant', async () => {
+  redis.status = 'ready';
+  const a = app();
+  const url = '/api/dashboard/live';
+  mockDb.queueResponse({ rows: [ROWS[0]] }, { rows: [ROWS[1]] }, { rows: [ROWS[2]] });
+  const firstPlant = () => request(a).get(url).set('x-role', 'OPERATOR').set('x-plant', '3');
+  const [first, duplicate] = await Promise.all([firstPlant(), firstPlant()]);
+  expect(first.body.data).toEqual([ROWS[0]]);
+  expect(duplicate.body).toEqual(first.body);
+  expect(mockDb.calls()).toHaveLength(1);
+
+  const otherPlant = await request(a).get(url).set('x-role', 'OPERATOR').set('x-plant', '5');
+  const otherCompany = await request(a).get(url).set('x-company', '5').set('x-role', 'OPERATOR').set('x-plant', '3');
+  expect(otherPlant.body.data).toEqual([ROWS[1]]);
+  expect(otherCompany.body.data).toEqual([ROWS[2]]);
+  expect((await firstPlant().set('x-perms', 'page:dashboard:view')).status).toBe(403);
+  expect(mockDb.calls()).toHaveLength(3);
 });
 
 test('an account without a company is refused before any query', async () => {

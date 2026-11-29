@@ -180,21 +180,6 @@ exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
     jobMap[r.machine_id] = r;
   });
 
-  /* ================= COMPONENT TARGET ================= */
-
-  const { rows: componentRows } = await db.query(`
-    SELECT j.machine_id, j.target_qty AS target, COALESCE(c.multiplication_factor, 1) AS multiplication_factor
-    FROM machine_current_job j
-    LEFT JOIN components c ON c.id=j.component_id
-    WHERE j.machine_id=ANY($1)
-    AND j.is_active=TRUE
-  `, [machineIds]);
-
-  const componentMap  = {};
-  componentRows.forEach(r => {
-    componentMap[r.machine_id]   = Number(r.target || 0);
-  });
-
   /* ================= PRODUCTION ================= */
   /*
    * FIX: shift_id alone repeats every day (same shift runs
@@ -371,7 +356,7 @@ exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
      * Example: 12hr shift, 1hr break → plannedMinutes=660
      *   achieved=35, target=60 → utilization = 35/60×100 = 58.33%
      *
-     * target_qty comes from componentMap (components table).
+     * target_qty comes from the machine's current job.
      * achieved comes from parts_count (machine shift counter).
      *
      * FALLBACK: if no target is set (target=0), fall back to
@@ -395,10 +380,10 @@ exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
 
     /* ================= UTILIZATION ================= */
 
-    const _target = componentMap[m.id] || 0;
+    const target = Number(job.target_qty) || 0;
 
-    const _rawUtil = _target > 0
-      ? (achieved * 100) / _target
+    const _rawUtil = target > 0
+      ? (achieved * 100) / target
       : plannedMinutes > 0
         ? (Math.min(runSeconds / 60, shiftElapsedMinutes) * 100) / plannedMinutes
         : 0;
@@ -431,7 +416,7 @@ exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
 
       utilization,
 
-      target_qty: componentMap[m.id] || 0,
+      target_qty: target,
 
       achieved_qty: achieved
     });

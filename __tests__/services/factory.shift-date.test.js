@@ -2,7 +2,7 @@
    date, including the following morning of an overnight shift. */
 jest.mock('../../src/db', () => ({ query: jest.fn() }));
 jest.mock('../../src/dashboard/oee.dashboard.service', () => ({
-  machineTotals: jest.fn(async () => []),
+  machineFactors: jest.fn(async () => []),
   deriveOee: jest.fn(),
   fleetOee: jest.fn(() => ({})),
   DEFAULT_THRESHOLDS: {}
@@ -22,7 +22,7 @@ const shiftQuery = () => db.query.mock.calls.find(([sql]) => /FROM shifts sh/.te
 
 beforeEach(() => {
   jest.useFakeTimers().setSystemTime(new Date('2026-10-27T12:34:00+05:30'));
-  oee.machineTotals.mockClear();
+  oee.machineFactors.mockClear();
   oee.deriveOee.mockClear();
   db.query.mockReset().mockImplementation(async sql => {
     let rows = [];
@@ -50,7 +50,9 @@ test('noon matches report raw149 parts,37.75 run hours and30.52kWh; tonight is n
   expect(out.time.run_seconds / 3600).toBe(37.75);
   expect(out.energy.kwh).toBe(30.52);
   expect(out.trend.reduce((total, row) => total + row.kwh, 0)).toBe(30.52);
-  expect(oee.machineTotals).toHaveBeenCalledWith(expect.objectContaining({ start: '2026-10-27T02:30:00.000Z', end: '2026-10-27T07:04:00.000Z' }));
+  expect(db.query.mock.calls.find(([sql]) => /FROM downtime_events/.test(sql))[1])
+    .toEqual([4, '2026-10-27T02:30:00.000Z', '2026-10-27T07:04:00.000Z']);
+  expect(oee.machineFactors).toHaveBeenCalledWith({ companyId: 4, machineId: null, shiftId: null, day: '2026-10-27' });
   expect(out.updated_at).toBe('2026-10-27T07:04:00.000Z');
 });
 
@@ -110,7 +112,9 @@ test('selecting the night shift preserves the shared overnight window for calend
   expect(out.time.run_seconds).toBe(0);
   expect(out.trend).toEqual([]);
   expect(out.shiftwise.map(row => row.shift_id)).toEqual([2]);
-  expect(oee.machineTotals).toHaveBeenCalledWith(expect.objectContaining({ shiftId: 2, start: '2026-10-27T14:30:00.000Z', end: '2026-10-27T14:30:00.000Z' }));
+  expect(db.query.mock.calls.find(([sql]) => /FROM downtime_events/.test(sql))[1])
+    .toEqual([4, '2026-10-27T14:30:00.000Z', '2026-10-27T14:30:00.000Z', 2]);
+  expect(oee.machineFactors).toHaveBeenCalledWith({ companyId: 4, machineId: null, shiftId: 2, day: '2026-10-27' });
   expect(shiftQuery()[1][1]).toBe('2026-10-27');
 });
 
@@ -140,7 +144,7 @@ test('machines without a target remain in pieces but do not inflate the target a
 });
 
 test('OEE receives the exact matched machine rollup totals rather than previous-night output', async () => {
-  oee.machineTotals.mockResolvedValueOnce([{ machine_id: 7, produced: 999, run_seconds: 999999, idle_seconds: 1, hours: 10, rejected: 1, cycle_seconds: 25, mult: 2 }]);
+  oee.machineFactors.mockResolvedValueOnce([{ machine_id: 7, rejected: 1, cycle_seconds: 25, mult: 2 }]);
   await svc.getFactoryDashboard(request());
   expect(oee.deriveOee).toHaveBeenCalledWith(expect.objectContaining({ machine_id: 7, produced: 119, run_seconds: 100000, idle_seconds: 10000, hours: 1, rejected: 1, cycle_seconds: 25, mult: 2 }), {});
 });
@@ -192,5 +196,8 @@ test('live machine state and job target cannot use another company or future tel
   const target = db.query.mock.calls.find(([text]) => /j\.target_qty::numeric AS target/.test(text))[0];
   expect(live).toContain('t.company_id = $1');
   expect(live).toContain('t.received_at <= NOW()');
+  expect(live).toContain('t.machine_id = m.id');
+  expect(live).toContain("t.received_at > NOW() - INTERVAL '60 seconds'");
+  expect(live).toContain('ORDER BY t.received_at DESC LIMIT 1');
   expect(target).toContain('WHERE j.company_id = $1');
 });

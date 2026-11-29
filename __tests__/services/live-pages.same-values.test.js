@@ -61,10 +61,13 @@ test('a component without a part number has none on either page; component_id st
 
 test('the card reads the part number from the job\'s own component, for the machines on the page only', async () => {
   given('PN-45-1002');
-  await svc.dashboard(null, 4);
-  const q = calls.find(c => LIST_JOB.test(c.text));
+  const dashboard = await svc.dashboard(null, 4);
+  const jobs = calls.filter(c => /FROM machine_current_job/.test(c.text));
+  expect(jobs).toHaveLength(1);
+  const [q] = jobs;
   expect(q.text).toMatch(/LEFT JOIN components c ON c\.id = j\.component_id/);
   expect(q.params).toEqual([[25]]);
+  expect(dashboard.machines[0].target_qty).toBe(60);
 });
 
 test('two operators on one machine and shift: both pages pick the latest assignment', async () => {

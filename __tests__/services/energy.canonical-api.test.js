@@ -18,7 +18,7 @@ jest.mock('../../src/dashboard/energy-store', () => ({
   factoryEnergy: jest.fn(), attachReportEnergy: jest.fn()
 }), { virtual: true });
 jest.mock('../../src/dashboard/oee.dashboard.service', () => ({
-  machineTotals: jest.fn(async () => []), deriveOee: jest.fn(row => row),
+  machineFactors: jest.fn(async () => []), deriveOee: jest.fn(row => row),
   fleetOee: jest.fn(() => ({ availability_pct: null, performance_pct: null, quality_pct: null, oee_pct: null })),
   DEFAULT_THRESHOLDS: {}
 }));

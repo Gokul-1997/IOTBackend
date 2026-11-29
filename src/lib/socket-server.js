@@ -106,8 +106,8 @@ function attach(io, { db }) {
 
     // New clients opt in to bounded machine subscriptions; old clients keep
     // their company feed. Room names and ownership always come from the server.
-    let machineRooms = [];
-    let scopeVersion = 0;
+    let machineRooms = new Set();
+    let onFleetFeed = true;
     let scopeWindow = Date.now();
     let scopeRequests = 0;
     socket.on('subscribeMachines', async (ids, acknowledge) => {
@@ -120,29 +120,34 @@ function attach(io, { db }) {
           ids.some(id => !Number.isSafeInteger(id) || id <= 0)) {
         return reply({ ok: false, code: 'INVALID_SUBSCRIPTION' });
       }
-      const version = ++scopeVersion;
-      const uniqueIds = [...new Set(ids)];
-      try {
-        const { rows } = uniqueIds.length ? await db.query(
-          'SELECT id FROM machines WHERE company_id = $1 AND id = ANY($2::int[]) AND is_active = true AND ($3::int IS NULL OR plant_id = $3)',
-          [companyId, uniqueIds, plantId]
-        ) : { rows: [] };
-        if (version !== scopeVersion || !socket.connected) return reply({ ok: false, code: 'SUPERSEDED' });
-        if (rows.length !== uniqueIds.length) return reply({ ok: false, code: 'FORBIDDEN' });
-        // With the current in-process adapter these room operations are synchronous.
-        // A distributed adapter rollout must preserve the ordering of scope changes.
-        socket.leave(feedRoom);
-        for (const room of machineRooms) socket.leave(room);
-        // A plant-bound room includes the authorized plant. Moving a machine
-        // then stops its updates reaching an old plant's prior subscription.
-        machineRooms = rows.map(row => plantId == null
-          ? `company:${companyId}:machine:${row.id}`
-          : `company:${companyId}:plant:${plantId}:machine:${row.id}`);
-        if (machineRooms.length) socket.join(machineRooms);
-        reply({ ok: true });
-      } catch {
-        reply({ ok: false, code: 'SUBSCRIPTION_UNAVAILABLE' });
+      if (!socket.connected) return reply({ ok: false, code: 'UNAUTHORIZED' });
+
+      // Use the same authoritative placement as relay(). A pending move or
+      // deactivation closes routing until the mutation settles. This also
+      // keeps rotating fleet views from issuing a database query per socket.
+      const rooms = new Set();
+      for (const id of new Set(ids)) {
+        const machine = placement.resolve({ machine_id: id, company_id: companyId });
+        if (!machine || (plantId != null && machine.plant_id !== plantId)) {
+          return reply({ ok: false, code: 'FORBIDDEN' });
+        }
+        rooms.add(plantId == null
+          ? `company:${companyId}:machine:${id}`
+          : `company:${companyId}:plant:${plantId}:machine:${id}`);
       }
+      // Room updates are synchronous with the current in-process adapter.
+      if (onFleetFeed) {
+        socket.leave(feedRoom);
+        onFleetFeed = false;
+      }
+      for (const room of machineRooms) {
+        if (!rooms.has(room)) socket.leave(room);
+      }
+      for (const room of rooms) {
+        if (!machineRooms.has(room)) socket.join(room);
+      }
+      machineRooms = rooms;
+      reply({ ok: true });
     });
 
     socket.on('joinPlant', () => { /* superseded by the company room */ });

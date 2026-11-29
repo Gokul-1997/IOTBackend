@@ -85,6 +85,56 @@ function resolveThresholds(q) {
   return { good, fair };
 }
 
+function factorCtes(qualityFrom, qualityTo, { machine, shift }) {
+  return `cycle AS (
+       /* Cycle time comes from the component on the machine's current job. */
+       SELECT mcj.machine_id,
+              MAX(EXTRACT(EPOCH FROM c.cycle_time))::numeric AS cycle_seconds,
+              MAX(COALESCE(c.multiplication_factor, 1))::numeric AS mult
+         FROM machine_current_job mcj
+         JOIN machines cm ON cm.id = mcj.machine_id AND cm.company_id = $1 AND cm.is_active = TRUE
+         JOIN components c ON c.id = mcj.component_id AND c.company_id = $1
+        WHERE mcj.company_id = $1 AND mcj.is_active = TRUE${plantSql('mcj.machine_id')}
+          ${machine ? `AND mcj.machine_id = ${machine}` : ''}
+        GROUP BY mcj.machine_id
+     ),
+     qual AS (
+       /* quality_entries carries no company_id, so scope it through the machine. */
+       SELECT q.machine_id,
+              SUM(COALESCE(q.reject_qty,0) + COALESCE(q.rework_qty,0))::bigint AS rejected,
+              SUM(COALESCE(q.rework_qty,0))::bigint AS rework
+         FROM quality_entries q
+         JOIN machines qm ON qm.id = q.machine_id AND qm.company_id = $1 AND qm.is_active = TRUE
+         LEFT JOIN shifts qs ON qs.id = q.shift_id AND qs.company_id = $1
+        WHERE TRUE${plantSql('q.machine_id')} AND q.shift_date >= ${qualityFrom}
+          AND q.shift_date <= ${qualityTo}
+          AND q.shift_date <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
+          AND (qs.start_time IS NULL OR (q.shift_date + qs.start_time) AT TIME ZONE 'Asia/Kolkata' <= NOW())
+          ${machine ? `AND q.machine_id = ${machine}` : ''}
+          ${shift ? `AND q.shift_id = ${shift}` : ''}
+        GROUP BY q.machine_id
+     )`;
+}
+
+// Factory already has the hour totals and only needs these factors to
+// calculate OEE. Its live, alarm and downtime tiles run separate queries.
+async function machineFactors({ companyId, machineId, shiftId, day }) {
+  const params = [companyId, day];
+  const machine = machineId ? `$${params.push(machineId)}` : null;
+  const shift = shiftId ? `$${params.push(shiftId)}` : null;
+  const { rows } = await pool.query(`
+    WITH ${factorCtes('$2::date', '$2::date', { machine, shift })}
+    SELECT m.id AS machine_id, cy.cycle_seconds, cy.mult,
+           COALESCE(q.rejected, 0)::bigint AS rejected
+      FROM machines m
+      LEFT JOIN cycle cy ON cy.machine_id = m.id
+      LEFT JOIN qual q ON q.machine_id = m.id
+     WHERE m.company_id = $1 AND m.is_active = TRUE${plantSql('m.id')}
+       ${machine ? `AND m.id = ${machine}` : ''}
+     ORDER BY ${machineOrder('m.machine_serial_no')}`, params);
+  return rows;
+}
+
 /**
  * Per-machine totals over the window.
  *
@@ -114,35 +164,7 @@ async function machineTotals({ companyId, machineId, shiftId, start, end, shiftD
           ${sf ? `AND ph.shift_id = ${sf}` : ''}
         GROUP BY ph.machine_id
      ),
-     cycle AS (
-       /* Cycle time comes from the component on the machine's current job.
-          A machine with no job, or a job with no component, has no cycle
-          time — and therefore no knowable performance. */
-       SELECT mcj.machine_id,
-              MAX(EXTRACT(EPOCH FROM c.cycle_time))::numeric AS cycle_seconds,
-              MAX(COALESCE(c.multiplication_factor, 1))::numeric AS mult
-         FROM machine_current_job mcj
-         JOIN machines cm ON cm.id = mcj.machine_id AND cm.company_id = $1 AND cm.is_active = TRUE
-         JOIN components c ON c.id = mcj.component_id AND c.company_id = $1
-        WHERE mcj.company_id = $1 AND mcj.is_active = TRUE${plantSql('mcj.machine_id')}
-        GROUP BY mcj.machine_id
-     ),
-     qual AS (
-       /* quality_entries carries no company_id, so scoping is through the
-          machine — without it the table is global across tenants. */
-       SELECT q.machine_id,
-              SUM(COALESCE(q.reject_qty,0) + COALESCE(q.rework_qty,0))::bigint AS rejected,
-              SUM(COALESCE(q.rework_qty,0))::bigint AS rework
-         FROM quality_entries q
-         JOIN machines qm ON qm.id = q.machine_id AND qm.company_id = $1
-         LEFT JOIN shifts qs ON qs.id = q.shift_id AND qs.company_id = $1
-        WHERE TRUE${plantSql('q.machine_id')} AND q.shift_date >= ${qualityFrom}
-          AND q.shift_date <= ${qualityTo}
-          AND q.shift_date <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
-          AND (qs.start_time IS NULL OR (q.shift_date + qs.start_time) AT TIME ZONE 'Asia/Kolkata' <= NOW())
-          ${sf ? `AND q.shift_id = ${sf}` : ''}
-        GROUP BY q.machine_id
-     ),
+     ${factorCtes(qualityFrom, qualityTo, { machine: mf, shift: sf })},
      alarms AS (
        SELECT a.machine_id, COUNT(*)::int AS alarm_count
          FROM machine_alarms a
@@ -536,6 +558,7 @@ exports.getExportRows = async (q = {}) => {
 
 exports.resolveRange = resolveRange;
 exports.machineTotals = machineTotals;   // shared with the Operator screen
+exports.machineFactors = machineFactors;
 exports.resolveThresholds = resolveThresholds;
 exports.deriveOee = deriveOee;
 exports.classify = classify;
