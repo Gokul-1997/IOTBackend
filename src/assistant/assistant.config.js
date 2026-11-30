@@ -10,8 +10,12 @@
  *                             the user: "Haiku, very low cost"). Keep it: the assistant
  *                             forces a tool call each turn, which Sonnet 5.5 and Opus 5.5
  *                             refuse, and the prices below are Haiku 5.5's
- *   ASSISTANT_MAX_TOKENS      reply length cap per model call (default 800; a reply is
- *                             at most 2,000 characters)
+ *   ASSISTANT_MAX_TOKENS      the cap on one model call's output (default 4096). Claude Haiku
+ *                             5.5 thinks before it answers and that thinking counts here: at
+ *                             800 a question needing a little thought was cut off before its
+ *                             reply and wrongly told "outside what I can help with" (30 Nov
+ *                             2026). Only what is written is billed, so a higher cap costs
+ *                             nothing more; a reply itself is at most 2,000 characters
  *   ASSISTANT_TIMEOUT_MS      one model call (default 45 s)
  *   ASSISTANT_MAX_CONCURRENT  questions answered at once across the server (8)
  *
@@ -61,7 +65,7 @@ module.exports = () => ({
   workspaceIdSet: !!String(process.env.ANTHROPIC_WORKSPACE_ID || '').trim(),
   apiUrl: 'https://api.anthropic.com/v1/messages',
   model: String(process.env.ASSISTANT_MODEL || '').trim() || 'claude-haiku-5-5',
-  maxTokens: positive(process.env.ASSISTANT_MAX_TOKENS, 800, 4096),
+  maxTokens: positive(process.env.ASSISTANT_MAX_TOKENS, 4096, 16000),
   timeoutMs: positive(process.env.ASSISTANT_TIMEOUT_MS, 45000, 120000),
   questionTimeoutMs: positive(process.env.ASSISTANT_QUESTION_TIMEOUT_MS, 90000, 180000),
   maxConcurrent: positive(process.env.ASSISTANT_MAX_CONCURRENT, 8, 100),

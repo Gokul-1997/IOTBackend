@@ -145,12 +145,13 @@ describe('status', () => {
     expect(s).toMatchObject({ enabled: true, name: 'Mexa AI',
       allowance: { limit: 50, used: 12, remaining: 38, timezone: 'Asia/Kolkata', resets_text: '12:00 am (Asia/Kolkata)' } });
     expect(s.welcome).toBe('Hi, I’m Mexa AI, your company assistant. Ask me about production, OEE, machines, alarms, downtime, maintenance or energy — or how to do something in MEXA.');
-    expect(s.suggestions).toEqual(['Summarize today’s production.', 'Compare this week’s OEE with last week.',
+    expect(s.suggestions).toEqual(['Summarize today’s production.', 'Chart this week’s OEE by machine.', 'Compare this week’s OEE with last week.',
       'How do I download a report?', 'Show my company’s registered details.']);
 
     database();
     const oeeOnly = await createAssistant({ config: config() }).status(person(['page:oee-reports:view']));
-    expect(oeeOnly.suggestions).toEqual(['Compare this week’s OEE with last week.', 'How do I download a report?', 'Show my company’s registered details.']);
+    expect(oeeOnly.suggestions).toEqual(['Chart this week’s OEE by machine.', 'Compare this week’s OEE with last week.', 'How do I download a report?',
+      'Show my company’s registered details.']);
 
     // the whole company's assistant: a role that sees machines, alarms and maintenance is offered those
     database();
@@ -164,9 +165,11 @@ describe('status', () => {
 describe('a question answered from the reports', () => {
   test('an invented model figure is replaced with values actually read for this company', async () => {
     database();
+    // sent back once (30 Nov 2026), and still invented: the database's own values are given instead
     const { callModel } = scripted(
       [use('production_report', { date_from: '2026-10-22', date_to: '2026-10-22' })],
-      reply('answer', 'Today the machines produced 999999 parts.')
+      reply('answer', 'Today the machines produced 999999 parts.'),
+      reply('answer', 'Today the machines produced 999998 parts.')
     );
     const a = createAssistant({ callModel, config: config(), now: () => new Date('2026-10-22T06:00:00Z') });
     const result = await a.chat(person(), ask('How many parts were produced today?'));
@@ -252,6 +255,7 @@ describe('a question answered from the reports', () => {
     const { callModel, sent } = scripted([use('company_details', {})], reply('answer', 'S AND T, Coimbatore.'));
     await createAssistant({ callModel, config: config() }).chat(person(), ask('Show my company’s registered details.'));
     expect(JSON.parse(toolResults(sent)[0].content)).toEqual({
+      read: 1,
       company_name: 'S AND T', company_code: 'SNT', address: 'Coimbatore', contact_email: 'ops@snt.test', contact_phone: '0422',
       timezone: 'Asia/Kolkata', registered_on: '01 Jan 2026', plan_name: 'Gold', plants: ['Unit 1'], active_machines: 20
     });
@@ -489,7 +493,7 @@ describe('what it may cost', () => {
 
   test('until S&T sets its own: 50 questions a day for the company, 50 answers a person, US$5 a month — the server\'s ceilings far above', () => {
     const cfg = require('../../src/assistant/assistant.config')();
-    expect(cfg).toMatchObject({ companyDailyMax: 10000, dailyLimitMax: 1000, monthlyBudgetUsd: 1000, maxTokens: 800,
+    expect(cfg).toMatchObject({ companyDailyMax: 10000, dailyLimitMax: 1000, monthlyBudgetUsd: 1000, maxTokens: 4096,
                                 priceInputPerM: 0.1, priceCachedPerM: 0.01, priceOutputPerM: 0.5, model: 'claude-haiku-5-5' });
     const { DEFAULT_LIMIT, DEFAULT_COMPANY_LIMIT } = require('../../src/assistant/assistant.allowance');
     const { DEFAULT_MONTHLY_USD } = require('../../src/assistant/assistant.budget');
@@ -783,5 +787,94 @@ describe('the rest of the company', () => {
     expect(sent[0].tools.map(t => t.name)).toEqual(['mexa_help', 'machines_and_shifts', 'company_details', 'reply']);
     expect(JSON.parse(toolResults(sent)[0].content).sections[0].title).toBe('Users, roles, access and passwords');
     expect(r).toMatchObject({ kind: 'answer', text: 'Open Profile → Change password.' });
+  });
+});
+
+/*
+ * 30 Nov 2026, the user: "customers say the AI is not accurate — database data
+ * accuracy is very important", and "any chart question: show the data as a
+ * chart". A figure the tools did not read (or that belongs to another
+ * machine) goes back to the model once; charts are drawn from the reads.
+ */
+describe('accuracy and charts', () => {
+  const today = { date_from: '2026-10-22', date_to: '2026-10-22' };
+  const at = () => new Date('2026-10-22T06:00:00Z');
+
+  test('each read comes with its number and what can be drawn from it', async () => {
+    database();
+    const { callModel, sent } = scripted([use('production_report', today)], reply('answer', 'Today: 65 parts.'));
+    await createAssistant({ callModel, config: config(), now: at }).chat(person(), ask('Production today'));
+    const first = JSON.parse(toolResults(sent)[0].content);
+    expect(first.read).toBe(1);
+    // one day: no day-by-day line (a trend needs two days)
+    expect(first.charts).toEqual(['by_machine.parts', 'by_machine.run_hours', 'by_machine.idle_hours', 'by_shift.parts', 'by_shift.run_hours', 'by_shift.idle_hours']);
+    expect(sent[0].tools.find(t => t.name === 'reply').input_schema.properties.chart).toBeTruthy();
+    expect(sent[0].system[0].text).toMatch(/never type a chart's values/);
+  });
+
+  test('a chart the reply names is drawn from the database\'s own values, never the model\'s', async () => {
+    database();
+    const { callModel } = scripted([use('production_report', today)],
+      [use('reply', { kind: 'answer', text: 'Today 65 parts; VMC - 12 - F made 40.', chart: { type: 'bar', series: [{ read: 1, data: 'by_machine.parts' }] } }, 'r1')]);
+    const r = await createAssistant({ callModel, config: config(), now: at }).chat(person(), ask('Chart today’s production by machine'));
+    expect(r.chart).toEqual({ type: 'bar', title: 'Parts by machine', by: 'machine', subtitle: '22 Oct 2026', unit: 'pcs',
+      categories: ['VMC - 12 - F', 'VMC - 13 - M'], series: [{ name: 'Parts', values: [40, 25] }], source: 'Production report' });
+    expect(r.text).toBe('Today 65 parts; VMC - 12 - F made 40.');
+  });
+
+  test('asked for a chart and none named: the most fitting is drawn; not asked, none is added', async () => {
+    database();
+    let { callModel } = scripted([use('production_report', today)], reply('answer', 'Today: 65 parts.'));
+    const drawn = await createAssistant({ callModel, config: config(), now: at }).chat(person(), ask('Show today’s production as a chart'));
+    expect(drawn.chart).toMatchObject({ type: 'bar', title: 'Parts by machine', series: [{ values: [40, 25] }] });
+
+    database();
+    ({ callModel } = scripted([use('production_report', today)], reply('answer', 'Today: 65 parts.')));
+    const plain = await createAssistant({ callModel, config: config(), now: at }).chat(person(), ask('How many parts today?'));
+    expect(plain).not.toHaveProperty('chart');
+  });
+
+  test('a figure of the wrong machine goes back to the model once; its corrected answer stands', async () => {
+    database();
+    const { callModel, sent } = scripted(
+      [use('production_report', today)],
+      reply('answer', 'Today VMC - 12 - F made 25 parts.'),
+      [use('reply', { kind: 'answer', text: 'Today VMC - 12 - F made 40 parts.' }, 'r2')]
+    );
+    const r = await createAssistant({ callModel, config: config(), now: at }).chat(person(), ask('How many parts did VMC 12 make today?'));
+    expect(r).toMatchObject({ kind: 'answer', text: 'Today VMC - 12 - F made 40 parts.', validation: { status: 'matched_database_values' } });
+    expect(callModel).toHaveBeenCalledTimes(3);
+    const back = toolResults(sent).find(b => b.tool_use_id === 'r1');
+    expect(back.is_error).toBe(true);
+    expect(back.content).toContain('These figures are not the figures of the machine, shift or reason they are written with: 25.');
+    expect(db.inserts).toBe(1);                                          // one answer counted
+  });
+
+  test('a correct answer with its date and duration stands as written — not replaced by a list of values', async () => {
+    database();
+    const { callModel } = scripted([use('production_report', today)],
+      reply('answer', 'On 22 Oct 2026 the machines made 65 parts in 1 h 20 min of run time.'));
+    const r = await createAssistant({ callModel, config: config(), now: at }).chat(person(), ask('Production today'));
+    expect(r).toMatchObject({ text: 'On 22 Oct 2026 the machines made 65 parts in 1 h 20 min of run time.', validation: { status: 'matched_database_values' } });
+    expect(callModel).toHaveBeenCalledTimes(2);
+  });
+
+  test('a reply cut off before it was written is not passed off as "outside what I can do"', async () => {
+    database();
+    const callModel = jest.fn()
+      .mockResolvedValueOnce({ content: [use('production_report', today)], stop_reason: 'tool_use', usage: { input_tokens: 900, output_tokens: 80 } })
+      .mockResolvedValueOnce({ content: [{ type: 'thinking', thinking: '' }], stop_reason: 'max_tokens', usage: { input_tokens: 900, output_tokens: 4096 } });
+    await expect(createAssistant({ callModel, config: config(), now: at }).chat(person(), ask('Production today')))
+      .rejects.toMatchObject({ status: 502, code: 'ASSISTANT_UNFINISHED' });
+    expect(db.inserts).toBe(0);
+    expect(db.tokens.output).toBe(4176);                                 // its tokens kept for the bill
+  });
+
+  test('a question the model declines gets the app\'s own sentence', async () => {
+    database();
+    const callModel = jest.fn().mockResolvedValue({ content: [], stop_reason: 'refusal', usage: { input_tokens: 900, output_tokens: 3 } });
+    const r = await createAssistant({ callModel, config: config(), now: at }).chat(person(), ask('Something else entirely'));
+    expect(r.kind).toBe('out_of_scope');
+    expect(r).not.toHaveProperty('chart');
   });
 });

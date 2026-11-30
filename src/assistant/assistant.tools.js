@@ -111,6 +111,15 @@ const clip = (v, n = 120) => (v == null ? null : String(v).replace(/\s+/g, ' ').
 /** "22 Oct 2026, 2:05 pm" in the company's own time. */
 const at = (v, tz) => (v ? new Intl.DateTimeFormat('en-IN', { timeZone: tz || 'Asia/Kolkata', day: 'numeric', month: 'short',
   year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(v)) : null);
+/** A day from the database as YYYY-MM-DD — a DATE arrives as local midnight, so its own date parts, never toISOString. */
+const dayOf = v => {
+  if (v instanceof Date && !Number.isNaN(v.getTime())) {
+    return `${v.getFullYear()}-${String(v.getMonth() + 1).padStart(2, '0')}-${String(v.getDate()).padStart(2, '0')}`;
+  }
+  return String(v ?? '').slice(0, 10);
+};
+/** Day-by-day figures are given for periods up to a month (charts: a line a day). */
+const DAILY_DAYS = 31;
 /** A machine's state now (Program Transfer's machine list), in words. */
 const MACHINE_STATUS_WORD = { RUNNING: 'running', IDLE: 'idle', ALARM: 'in alarm', EMERGENCY: 'in emergency stop', OFFLINE: 'disconnected' };
 
@@ -257,7 +266,12 @@ const TOOLS = {
             machines_with_oee: k.machines_measurable, machines_total: k.machines_total
           },
           note: k.oee_pct == null ? (d.coverage?.note || 'OEE needs a cycle time on the machine\'s current job.') : undefined,
-          machines: machines.sort((a, b) => b.parts - a.parts).slice(0, 25)
+          machines: machines.sort((a, b) => b.parts - a.parts).slice(0, 25),
+          // day by day, as the OEE Dashboard's trend: a day with nothing recorded has no figures
+          by_day: p.days > 1 && p.days <= DAILY_DAYS && Array.isArray(d.trend) ? d.trend.map(t => ({
+            day: dayOf(t.day), oee_pct: num(t.oee_pct), availability_pct: num(t.availability_pct),
+            performance_pct: num(t.performance_pct), quality_pct: num(t.quality_pct), parts: Number(t.produced) || 0
+          })) : undefined
         },
         source
       };
@@ -330,6 +344,10 @@ const TOOLS = {
           longest: k.longest ? { machine: k.longest.machine_serial_no, code: clip(k.longest.alarm_code, 40), message: clip(k.longest.message) } : null,
           top_machines: (d.by_machine || []).map(m => ({ name: m.machine_serial_no, alarms: m.total, critical: m.critical })),
           by_shift: (d.by_shift || []).map(s => ({ shift: s.shift_name, alarms: s.total, critical: s.critical })),
+          // as the Alarm Dashboard's trend: hour by hour for one day, else day by day
+          ...(Array.isArray(d.trend) && d.trend.length && (d.trend_by === 'hour'
+            ? { by_hour: d.trend.map(t => ({ hour: Number(t.hour), alarms: Number(t.total) || 0, critical: Number(t.critical) || 0 })) }
+            : p.days <= DAILY_DAYS ? { by_day: d.trend.map(t => ({ day: dayOf(t.day), alarms: Number(t.total) || 0, critical: Number(t.critical) || 0 })) } : {})),
           open_now: (d.alarms?.data || []).map(a => ({ machine: a.machine_serial_no, code: clip(a.alarm_code, 40), severity: a.severity,
                                                        message: clip(a.message), since: at(a.started_at, ctx.timezone), minutes: minutes(a.duration_seconds) })),
           open_listed: Math.min(10, d.alarms?.total || 0), open_total: d.alarms?.total || 0
@@ -456,7 +474,9 @@ const TOOLS = {
                     overload_alerts: k.overload_alerts, overload_limit_set: k.overload_limit_set },
           ...measurement,
           top_consumers: (d.top_consumers || []).map(m => ({ name: m.machine_serial_no, kwh: m.kwh, cost: m.cost, kwh_per_part: m.kwh_per_part })),
-          by_shift: (d.by_shift || []).slice(0, 6).map(x => ({ shift: x.shift_name, kwh: x.kwh, run_hours: hours(x.run_seconds), parts: x.produced }))
+          by_shift: (d.by_shift || []).slice(0, 6).map(x => ({ shift: x.shift_name, kwh: x.kwh, run_hours: hours(x.run_seconds), parts: x.produced })),
+          // day by day, as the Energy Dashboard's trend: a day no machine reported has no figure, not 0
+          by_day: p.days > 1 && Array.isArray(d.trend) ? d.trend.map(t => ({ day: dayOf(t.day), kwh: num(t.kwh), cost: num(t.cost) })) : undefined
         },
         source
       };

@@ -39,6 +39,7 @@ const tools = require('./assistant.tools');
 const signed = require('./assistant.history');
 const budget = require('./assistant.budget');
 const validation = require('./assistant.validation');
+const charts = require('./assistant.charts');
 
 const KINDS = ['answer', 'clarify', 'out_of_scope', 'restricted', 'not_found'];
 const MAX_ROUNDS = 4;
@@ -80,10 +81,22 @@ Understanding the question
 - Prefer a sensible default (today, all machines, all shifts) to asking. Ask one short question (kind "clarify") only when you cannot answer without it, for example a machine name that matches two machines.
 - To compare two periods, call the tool once for each period. "Right now" questions about machines use machine_status; open tickets and due maintenance use maintenance_status.
 
+Figures — the app checks every number in an answer against what the tools read, and an answer with a number they did not read is sent back to you
+- Copy each figure exactly as a tool gave it, with its unit; round only percentages, to one decimal place. Do not add up, average or work out figures the tools did not give — the one exception is the difference between two figures you quote.
+- Write each figure next to the machine, shift or reason it belongs to — the app checks that too.
+- Counts and ranks come from the tool results too ("2 of 3 machines", "the top 3").
+- Write dates as "22 Oct 2026", and only the days of the periods you read; write times as the tools wrote them.
+
+Charts
+- When the person asks for a chart, graph, plot, trend or anything visual — or the answer compares more than four machines, days, shifts or reasons — add a chart to the reply.
+- Every tool result has a "read" number and lists under "charts" what can be drawn from it (for example "by_machine.parts", or "states"). In the reply's chart, name the read number and one of those entries. Type "line" for days or hours, "bar" to compare machines, shifts or reasons, "donut" for parts of a whole (machine states, ticket statuses). To compare periods, read each period and name one series per read of the same entry, with a short name for each ("This week", "Last week").
+- The app draws the chart from the records themselves: never type a chart's values, and do not repeat them all in the text — give the two or three figures that matter.
+- If nothing you read can be drawn, say so in one line.
+
 Replying
 - End every turn by calling the reply tool exactly once.
 - kind "answer": lead with the result in one sentence, then up to six short lines with the key figures and their units (pcs, h, kWh, %, min) or the steps. At most about 140 words. Plain text; lines may start with "- ". No tables, no bold, no markdown headings, no links.
-- Name machines and shifts as the tools name them. Round percentages to one decimal place.`;
+- Name machines and shifts as the tools name them.`;
 
 /** Who is asking and what they are looking at, for this question only. */
 function situation({ company, today, weekday, timezone, can, context }) {
@@ -182,6 +195,7 @@ function createAssistant({ callModel = defaultCallModel, config = readConfig, no
     // what this person can ask about, most useful first; six at most
     const suggestions = [
       can.reports && 'Summarize today’s production.',
+      can.oee && 'Chart this week’s OEE by machine.',
       can.status && 'Which machines are running right now?',
       can.oee && 'Compare this week’s OEE with last week.',
       can.alarms && 'Show today’s open alarms.',
@@ -251,6 +265,8 @@ function createAssistant({ callModel = defaultCallModel, config = readConfig, no
       const evidence = [];
       let reads = 0;
       let grounded = false;            // a tool read company data, or a help topic matched, for this question
+      let checkedOnce = false;         // an answer sent back once for figures the tools did not read
+      const question = history.at(-1).content;
 
       for (let round = 0; round < MAX_ROUNDS; round++) {
         active();
@@ -263,20 +279,35 @@ function createAssistant({ callModel = defaultCallModel, config = readConfig, no
         active();
         const calls = (res.content || []).filter(b => b.type === 'tool_use');
         const reply = calls.find(c => c.name === 'reply');
+        // a declined question is outside what the assistant does; a reply cut off half-written is no reply
+        if (res.stop_reason === 'refusal') {
+          return replyFor(user, await finish({ user, reply: { input: { kind: 'out_of_scope', text: '' } }, res, say, allowance, sources, used, round, spent, grounded, evidence, today, question }));
+        }
+        if (!reply && res.stop_reason === 'max_tokens') throw fail(502, 'ASSISTANT_UNFINISHED', say.unfinished);
         if (reply || !calls.length) {
-          return replyFor(user, await finish({ user, reply, res, say, allowance, sources, used, round, spent, grounded, evidence }));
+          // an answer with a figure the tools did not read goes back to the model once, while it can still read again
+          const problem = !checkedOnce && round < MAX_ROUNDS - 1 ? unreadFigures(reply, evidence, today) : null;
+          if (problem) {
+            checkedOnce = true;
+            messages.push({ role: 'assistant', content: res.content },
+              { role: 'user', content: [{ type: 'tool_result', tool_use_id: reply.id, is_error: true, content: problem }] });
+            continue;
+          }
+          return replyFor(user, await finish({ user, reply, res, say, allowance, sources, used, round, spent, grounded, evidence, today, question }));
         }
         const results = [];
         for (const c of calls) {
           active();               // one at a time: a question is a few small reads
           // a model asking for report after report is stopped: each read is a database query and more tokens
           let r = ++reads > MAX_TOOL_CALLS ? { error: true, out: { problem: TOO_MANY } } : await tools.runTool(user, c.name, c.input, ctx);
-          let content = JSON.stringify(r.out);
+          // what can be drawn from this read, and its number to name it by (assistant.charts)
+          const menu = r.error ? [] : charts.menuFor(c.name, r.out);
+          let content = JSON.stringify(r.error ? r.out : { read: reads, ...r.out, ...(menu.length ? { charts: menu } : {}) });
           // a read too big for one answer costs tokens for nothing: the model is told to narrow it
           if (content.length > TOOL_RESULT_CHARS) { r = { error: true, out: { problem: TOO_BIG } }; content = JSON.stringify(r.out); }
           used.push(c.name);
           if (!r.error && (c.name !== 'mexa_help' || r.out?.sections)) grounded = true;
-          if (!r.error) evidence.push({ data: r.out, source: r.source, help: c.name === 'mexa_help' });
+          if (!r.error) evidence.push({ read: reads, tool: c.name, data: r.out, source: r.source, help: c.name === 'mexa_help' });
           if (r.source && !r.error) sources.push({ ...r.source,
             ...(c.name !== 'mexa_help' ? { checked_at: new Date().toISOString() } : {}) });
           results.push({ type: 'tool_result', tool_use_id: c.id, content, ...(r.error ? { is_error: true } : {}) });
@@ -304,8 +335,27 @@ function createAssistant({ callModel = defaultCallModel, config = readConfig, no
     }
   }
 
+  /**
+   * An answer's figures the tools did not read for this question, as the
+   * words sent back to the model — or null when there are none (or it is not
+   * an answer about company data). 30 Nov 2026: before, such an answer was
+   * replaced at once by a list of raw database values.
+   */
+  function unreadFigures(reply, evidence, today) {
+    const asked = reply?.input || {};
+    if (!reply || asked.kind !== 'answer' || !evidence.some(item => !item.help)) return null;
+    const check = validation.inspect(String(asked.text ?? ''), evidence, { today });
+    if (check.valid) return null;
+    const list = values => [...new Set(values)].slice(0, 8).join(', ');
+    return [
+      check.unsupported.length ? `These figures are not in what you read for this question: ${list(check.unsupported)}.` : '',
+      check.misattributed.length ? `These figures are not the figures of the machine, shift or reason they are written with: ${list(check.misattributed)}.` : '',
+      'Reply again: copy each figure exactly as the tool results give it, next to the machine, shift or reason it belongs to; read again with the tools if you need another figure, and leave out any figure you cannot find.'
+    ].filter(Boolean).join(' ');
+  }
+
   /** The reply tool's kind and text → what the person reads; a completed answer is counted, every token kept. */
-  async function finish({ user, reply, res, say, allowance, sources, used, round, spent, grounded, evidence }) {
+  async function finish({ user, reply, res, say, allowance, sources, used, round, spent, grounded, evidence, today = null, question = '' }) {
     const asked = reply?.input || {};
     let kind = KINDS.includes(asked.kind) ? asked.kind : 'answer';
     let text = String(reply ? asked.text ?? '' : (res.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n')).trim().slice(0, REPLY_CHARS);
@@ -314,7 +364,7 @@ function createAssistant({ callModel = defaultCallModel, config = readConfig, no
     if (kind === 'answer' && !grounded) kind = 'out_of_scope';
     let figures = null;
     if (kind === 'answer' && evidence.some(item => !item.help)) {
-      const check = validation.inspect(text, evidence);
+      const check = validation.inspect(text, evidence, { today });
       figures = { status: 'matched_database_values', checked_at: new Date().toISOString(), numerical_claims: check.claims };
       if (!check.valid) {
         const corrected = validation.databaseSummary(evidence);
@@ -328,15 +378,23 @@ function createAssistant({ callModel = defaultCallModel, config = readConfig, no
     if (kind === 'not_found') text = say.notFound;
     if ((kind === 'answer' || kind === 'clarify') && !text) throw fail(502, 'ASSISTANT_UNFINISHED', say.unfinished);
 
+    // a chart drawn from the records read — the one the reply named, or, when the person asked for one, the most fitting
+    let chart = null;
+    if (kind === 'answer') {
+      const reads = evidence.filter(item => !item.help);
+      chart = charts.build(asked.chart, reads) || (charts.wantsChart(question) ? charts.fallback(reads, question) : null);
+    }
+
     const after = await allowanceStore.record(user, allowance, { ...spent, answered: kind === 'answer' });
     spent.recorded = true;
     if (after.answer_limited) return { kind: 'limit', text: say.limit(after.resets_text), sources: [], allowance: allowanceStore.present(after) };
     console.log('[assistant] reply', JSON.stringify({
-      user: user.id, company: user.company_id, kind, rounds: round + 1, tools: used,
+      user: user.id, company: user.company_id, kind, rounds: round + 1, tools: used, figures: figures?.status ?? null,
+      chart: chart ? `${chart.type}:${chart.title}` : null,
       tokens: { in: spent.inputTokens, cached: spent.cachedTokens, out: spent.outputTokens }
     }));
     return { kind, text, sources: kind === 'answer' ? unique(sources) : [],
-      ...(kind === 'answer' ? { validation: figures } : {}), allowance: allowanceStore.present(after) };
+      ...(kind === 'answer' ? { validation: figures } : {}), ...(chart ? { chart } : {}), allowance: allowanceStore.present(after) };
   }
 
   return { status, chat, _answering: answering };
@@ -349,7 +407,8 @@ const REPLY_TOOL = {
     type: 'object',
     properties: {
       kind: { type: 'string', enum: KINDS, description: 'answer: the figures they asked for; clarify: one short question back; out_of_scope, restricted, not_found: the app shows its own sentence.' },
-      text: { type: 'string', description: 'What the person reads (for answer and clarify).' }
+      text: { type: 'string', description: 'What the person reads (for answer and clarify).' },
+      chart: charts.CHART_INPUT
     },
     required: ['kind', 'text'],
     additionalProperties: false
