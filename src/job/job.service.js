@@ -85,20 +85,29 @@ exports.stopJob = async (machine_id, company_id, plant_id = null) => {
   } finally { client.release(); }
 };
 
+/**
+ * The machines a job can start on: active and with no job running — each with
+ * how many components it has, so Start New Job can say up front that a
+ * machine has none (1 Dec 2026, the user: a machine with no components showed
+ * an empty "Select a component" and nothing else). And how many machines the
+ * company has and how many are busy, so "none free" can say why.
+ */
 exports.getAvailableMachines = async (company_id, plant_id = null) => {
   const { rows } = await db.query(`
-    SELECT m.id, m.machine_serial_no
+    SELECT m.id, m.machine_serial_no,
+           EXISTS (SELECT 1 FROM machine_current_job j WHERE j.machine_id = m.id AND j.is_active = TRUE) AS busy,
+           (SELECT COUNT(*)::int FROM components c WHERE c.machine_id = m.id AND c.company_id = m.company_id) AS components
     FROM machines m
     WHERE m.company_id = $1
       AND ($2::int IS NULL OR m.plant_id = $2)
       AND m.is_active = TRUE
-      AND NOT EXISTS (
-        SELECT 1 FROM machine_current_job j
-        WHERE j.machine_id = m.id AND j.is_active = TRUE
-      )
     ORDER BY ${machineOrder('m.machine_serial_no')}
   `, [company_id, plant_id]);
-  return rows;
+  const free = rows.filter(r => !r.busy);
+  return {
+    machines: free.map(r => ({ id: r.id, machine_serial_no: r.machine_serial_no, components: Number(r.components) || 0 })),
+    meta: { machines_total: rows.length, machines_busy: rows.length - free.length }
+  };
 };
 
 /**

@@ -127,6 +127,25 @@ describe('job reads', () => {
     expect(mockDb.calls()[0].params).toEqual([4, 10, 10]);
     expect(mockDb.calls()[0].text).toMatch(/ORDER BY j.started_at DESC, j.id DESC/);
   });
+  /* 1 Dec 2026, the user: a machine with no components showed an empty
+     "Select a component" and nothing else. Each free machine says how many
+     components it has; the totals say why none may be free. */
+  test('free machines come with their component count; busy ones are left out but counted', async () => {
+    mockDb.queueResponse(response([
+      { id: 7, machine_serial_no: 'VMC - 2 - F', busy: false, components: 0 },
+      { id: 8, machine_serial_no: 'VMC - 3 - F', busy: true, components: 4 },
+      { id: 9, machine_serial_no: 'HMC - 7 - F', busy: false, components: '3' }
+    ]));
+    const res = await request(app(fakeUser({ plant_id: 8 }))).get('/api/jobs/available-machines');
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ status: 'success',
+      data: [{ id: 7, machine_serial_no: 'VMC - 2 - F', components: 0 }, { id: 9, machine_serial_no: 'HMC - 7 - F', components: 3 }],
+      meta: { machines_total: 3, machines_busy: 1 } });
+    const [query] = mockDb.calls();
+    expect(query.params).toEqual([4, 8]);
+    expect(query.text).toMatch(/COUNT\(\*\)::int FROM components c WHERE c.machine_id = m.id AND c.company_id = m.company_id/);
+    expect(query.text).toMatch(/m.is_active = TRUE/);
+  });
   test('plant scope applies to both history data and count', async () => {
     mockDb.queueResponse(response(), response([{ total: 0 }]));
     await request(app(fakeUser({ plant_id: 8 }))).get('/api/jobs/history');

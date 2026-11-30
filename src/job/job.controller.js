@@ -69,8 +69,8 @@ exports.getCurrentJobs = async (req, res, next) => {
 
 exports.getAvailableMachines = async (req, res, next) => {
   try {
-    const result = await service.getAvailableMachines(req.user.company_id, req.user.plant_id);
-    res.json({ status: 'success', data: result });
+    const { machines, meta } = await service.getAvailableMachines(req.user.company_id, req.user.plant_id);
+    res.json({ status: 'success', data: machines, meta });
   } catch (err) {
     next(err);
   }
