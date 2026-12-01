@@ -1,6 +1,7 @@
 const db = require('../db');
 const { ownedOrThrow } = require('../lib/tenant');
-const { tableQuery } = require('../lib/table-query');
+const { tableQuery, listValues, BLANK } = require('../lib/table-query');
+const { machineOrder } = require('../lib/machine-order');
 const { validateCreate, normalizeOptionalDetails } = require('../helpers/validators/operator.validator');
 
 exports.create = async (data, plant_id, company_id) => {
@@ -57,9 +58,31 @@ exports.create = async (data, plant_id, company_id) => {
 };
 
 
+/* The machines each operator is on (2 Dec 2026, the user: "a new column for
+   the current machine he was assigned"): the active assignments, those
+   already started first, in machine-name order; one starting on a later day
+   (the Assignment page takes a date) carries that day. "Today" is the
+   company's own day. This company's machines only. */
+const ON_MACHINE = machineOrder('m.machine_serial_no');
+const CURRENT_MACHINES = `
+    LEFT JOIN LATERAL (
+      SELECT jsonb_agg(jsonb_build_object('id', m.id, 'name', m.machine_serial_no, 'from', a.assigned_from::text,
+                                          'upcoming', a.assigned_from > t.today)
+                       ORDER BY a.assigned_from > t.today, ${ON_MACHINE}, m.id) AS machines,
+             (array_agg(m.machine_serial_no ORDER BY a.assigned_from > t.today, ${ON_MACHINE}, m.id))[1] AS first_machine
+        FROM operator_machine_assignments a
+        JOIN machines m ON m.id = a.machine_id AND m.company_id = o.company_id
+        CROSS JOIN (SELECT (NOW() AT TIME ZONE c.timezone)::date AS today FROM companies c WHERE c.id = o.company_id) t
+       WHERE a.operator_id = o.id AND a.is_active = TRUE
+    ) am ON TRUE`;
+const ASSIGNED = `SELECT 1 FROM operator_machine_assignments fa
+                    JOIN machines fm ON fm.id = fa.machine_id AND fm.company_id = o.company_id
+                   WHERE fa.operator_id = o.id AND fa.is_active = TRUE`;
+const MACHINE_ID = /^[1-9][0-9]{0,8}$/;
+
 exports.list = async (plant_id, query, company_id) => {
-  const page = parseInt(query.page) || 1;
-  const limit = parseInt(query.limit) || 10;
+  const page = Math.max(1, parseInt(query.page) || 1);
+  const limit = Math.min(1000, Math.max(1, parseInt(query.limit) || 10));
   const offset = (page - 1) * limit;
   const search = query.search || '';
   /* Named columns only: this goes into the SQL text, and was taken from the
@@ -76,11 +99,30 @@ exports.list = async (plant_id, query, company_id) => {
   /* The Operators table's header (lib/table-query.js, 29 Oct 2026): sort any
      column; filter the shift and status; search the code and the name. */
   const table = tableQuery(query, {
-    sort: { code: 'o.operator_code', name: 'o.operator_name', shift: 's.shift_name', machines: 'COUNT(om.machine_id)', status: 'o.is_active' },
+    sort: {
+      code: 'o.operator_code', name: 'o.operator_name', shift: 's.shift_name', machines: 'COUNT(om.machine_id)', status: 'o.is_active',
+      // the current machine, by name; operators on none last either way
+      machine: dir => `(am.first_machine IS NULL), ${machineOrder('am.first_machine', dir)}`
+    },
     filter: { shift: 's.shift_name', status: 'o.is_active' },
     search: { code: 'o.operator_code', name: 'o.operator_name', shift: 's.shift_name' }
   }, values);
   for (const w of table.where) where += ` AND ${w}`;
+
+  /* ?f_machine=7,9 — operators on any of these machines; __blank__ — on none.
+     Machine ids, so two machines with one name stay apart. */
+  const machines = listValues(query.f_machine, 'machine');
+  if (machines) {
+    const ids = machines.filter(v => v !== BLANK);
+    if (ids.some(v => !MACHINE_ID.test(v))) throw { status: 400, message: 'A machine to filter by is not a machine id' };
+    const parts = [];
+    if (ids.length) {
+      values.push(ids.map(Number));
+      parts.push(`EXISTS (${ASSIGNED} AND fa.machine_id = ANY($${values.length}::int[]))`);
+    }
+    if (machines.includes(BLANK)) parts.push(`NOT EXISTS (${ASSIGNED})`);
+    where += ` AND ${parts.length > 1 ? `(${parts.join(' OR ')})` : parts[0]}`;
+  }
 
   if (search) {
     values.push(`%${search}%`);
@@ -114,7 +156,8 @@ exports.list = async (plant_id, query, company_id) => {
       s.start_time,
       s.end_time,
 
-      COUNT(om.machine_id) AS machine_count
+      COUNT(om.machine_id) AS machine_count,
+      COALESCE(am.machines, '[]'::jsonb) AS current_machines
 
     FROM operators o
     LEFT JOIN operator_shift_assignments os
@@ -122,9 +165,10 @@ exports.list = async (plant_id, query, company_id) => {
     LEFT JOIN shifts s ON s.id=os.shift_id
     LEFT JOIN operator_machine_assignments om
       ON om.operator_id=o.id AND om.is_active=TRUE
+    ${CURRENT_MACHINES}
 
     ${where}
-    GROUP BY o.id, s.shift_name, s.start_time, s.end_time
+    GROUP BY o.id, s.shift_name, s.start_time, s.end_time, am.machines, am.first_machine
     ORDER BY ${table.orderBy ? `${table.orderBy}, o.id` : `${sortBy} ${order}`}
     LIMIT ${limit} OFFSET ${offset}
   `;

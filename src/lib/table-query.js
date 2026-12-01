@@ -130,4 +130,4 @@ function tableRows(rows, query = {}, spec = {}) {
   return { rows: keyed.map(x => x.r), sort: { key, dir } };
 }
 
-module.exports = { tableQuery, tableRows, BLANK };
+module.exports = { tableQuery, tableRows, listValues, BLANK };
