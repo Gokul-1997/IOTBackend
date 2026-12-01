@@ -589,60 +589,342 @@ exports.remove = async (id) => {
   await applyCompanyStatus(id, false);
 };
 
-/**
- * Permanently delete a company and ALL related data.
- * CASCADE handles: company_plans, company_permissions, users.company_id, roles.company_id
- * We also need to clean up user_roles and user_sessions for users in this company.
+/*
+ * Permanently delete a company and everything it owns (1 Dec 2026, the user:
+ * "super admin company delete not working — why?").
+ *
+ * It deleted the company's users, roles, permissions and plan, then the
+ * company row, and the database refused: quality entries its people had
+ * entered, its machine photos, gateways, ingest gaps and more still pointed
+ * at the rows being deleted, through keys with no ON DELETE rule. The person
+ * saw "Something went wrong on the server", while the dialog promised "all
+ * machines, shifts and operators, all of its data".
+ *
+ * Now the database says what points at what, so a table added by a later
+ * migration is covered without a list kept by hand. One transaction, all or
+ * nothing:
+ *   - machine history in TimescaleDB tables goes first, matched on the column
+ *     the table is compressed by (machine or company), so only this company's
+ *     compressed batches are touched, never a whole table decompressed;
+ *   - every other table with a company_id loses this company's rows, each row
+ *     pointing at one being deleted going first, all the way down. Tables with
+ *     delete triggers go after their neighbours (the program-gateway guard
+ *     checks that no job is still open), and rows a trigger writes on the way
+ *     (the energy queue) are cleared before their parent goes;
+ *   - a row of another company is never deleted: one pointing here stops the
+ *     delete and the table is named;
+ *   - a key declared ON DELETE RESTRICT is a deliberate stop (an on-premise
+ *     licence), and the company holding an S&T super admin cannot be deleted.
+ *     The person is told why and nothing is deleted.
+ * Its people are signed out and its machine photos leave storage after the
+ * commit.
  */
-exports.permanentDelete = async (id) => {
-  const client = await db.connect();
+const qi = name => `"${String(name).replace(/"/g, '""')}"`;
+const col = (table, name) => `${qi(table)}.${qi(name)}`;
+const words = table => String(table || 'another table').replace(/_/g, ' ');
+const LICENCE = 'This company has an on-premise licence. Revoke the licence before deleting the company.';
+const REFUSALS = { deployment_licenses: LICENCE, deployment_license_events: LICENCE };
+const refused = message => ({ status: 409, code: 'COMPANY_DELETE_REFUSED', message });
+const stoppedBy = table => refused(REFUSALS[table] || `The company cannot be deleted while it still has ${words(table)}. Nothing was deleted.`);
+
+/**
+ * What the database says about itself, read before the delete begins (a failed
+ * look at TimescaleDB must not end the transaction): every foreign key with its
+ * ON DELETE rule (a no action, r restrict, c cascade, n set null, d set default),
+ * and per table whether it has a company_id, an integer machine_id, a row
+ * delete trigger, whether this login may delete from it, and, for a
+ * hypertable, whether it is compressed and by which columns.
+ */
+async function schemaOf(client) {
+  const { rows: keys } = await client.query(`
+    SELECT child.relname::text AS child, parent.relname::text AS parent, con.confdeltype::text AS rule,
+           array_agg(ca.attname::text ORDER BY k.ord) AS child_cols,
+           array_agg(pa.attname::text ORDER BY k.ord) AS parent_cols,
+           array_agg(ca.attnotnull ORDER BY k.ord) AS child_notnull
+      FROM pg_constraint con
+      JOIN pg_class child  ON child.oid  = con.conrelid
+      JOIN pg_class parent ON parent.oid = con.confrelid
+      JOIN pg_namespace cn ON cn.oid = child.relnamespace  AND cn.nspname = 'public'
+      JOIN pg_namespace pn ON pn.oid = parent.relnamespace AND pn.nspname = 'public'
+      CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS k(child_att, parent_att, ord)
+      JOIN pg_attribute ca ON ca.attrelid = con.conrelid  AND ca.attnum = k.child_att
+      JOIN pg_attribute pa ON pa.attrelid = con.confrelid AND pa.attnum = k.parent_att
+     WHERE con.contype = 'f' AND NOT child.relispartition
+     GROUP BY con.oid, child.relname, parent.relname, con.confdeltype
+     ORDER BY child.relname, con.oid`);
+  const { rows } = await client.query(`
+    SELECT c.relname::text AS name,
+           has_table_privilege(c.oid, 'DELETE') AS deletable,
+           EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                     AND a.attname = 'company_id') AS company,
+           EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                     AND a.attname = 'machine_id' AND a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype)) AS machine,
+           EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                     AND a.attname = 'storage_key') AS storage_key,
+           EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = c.oid AND NOT t.tgisinternal AND t.tgenabled <> 'D'
+                     AND (t.tgtype::int & 9) = 9) AS triggered
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'public'
+     WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition
+     ORDER BY c.relname`);
+  const tables = new Map(rows.map(t => [t.name, { ...t, hyper: null }]));
   try {
-    await client.query('BEGIN');
-
-    // Get all user IDs for this company
-    const { rows: companyUsers } = await client.query(
-      `SELECT id FROM users WHERE company_id = $1`, [id]
-    );
-    const userIds = companyUsers.map(u => u.id);
-
-    if (userIds.length > 0) {
-      // Delete user_roles
-      await client.query(`DELETE FROM user_roles WHERE user_id = ANY($1)`, [userIds]);
-      // Delete user_sessions
-      await client.query(`DELETE FROM user_sessions WHERE user_id = ANY($1)`, [userIds]);
-      // Delete password_reset_tokens
-      await client.query(`DELETE FROM password_reset_tokens WHERE user_id = ANY($1)`, [userIds]);
-      // Delete users
-      await client.query(`DELETE FROM users WHERE company_id = $1`, [id]);
-    }
-
-    // Delete custom roles for this company
-    const { rows: companyRoles } = await client.query(
-      `SELECT id FROM roles WHERE company_id = $1`, [id]
-    );
-    const roleIds = companyRoles.map(r => r.id);
-    if (roleIds.length > 0) {
-      await client.query(`DELETE FROM role_permissions WHERE role_id = ANY($1)`, [roleIds]);
-      await client.query(`DELETE FROM roles WHERE company_id = $1`, [id]);
-    }
-
-    // Delete company_permissions, company_plans (CASCADE should handle, but explicit)
-    await client.query(`DELETE FROM company_permissions WHERE company_id = $1`, [id]);
-    await client.query(`DELETE FROM company_plans WHERE company_id = $1`, [id]);
-
-    // Delete the company
-    const { rowCount } = await client.query(`DELETE FROM companies WHERE id = $1`, [id]);
-    if (!rowCount) {
-      await client.query('ROLLBACK');
-      throw { status: 404, message: 'Company not found' };
-    }
-
-    await client.query('COMMIT');
-    await require('../lib/auth-revision').invalidateUsers(userIds);
+    const { rows: hyper } = await client.query(`
+      SELECT hypertable_name::text AS name, compression_enabled AS compressed
+        FROM timescaledb_information.hypertables WHERE hypertable_schema = 'public'`);
+    for (const h of hyper) if (tables.has(h.name)) tables.get(h.name).hyper = { compressed: !!h.compressed, segmentby: null };
   } catch (e) {
-    await client.query('ROLLBACK');
-    throw e;
+    if (e.code !== '3F000' && e.code !== '42P01') console.warn('[company] hypertables not read:', e.message);
+    return { keys, tables };                                     // no TimescaleDB: plain tables only
+  }
+  try {
+    const { rows: settings } = await client.query(`
+      SELECT hypertable_name::text AS name, array_agg(attname::text ORDER BY segmentby_column_index) AS segmentby
+        FROM timescaledb_information.compression_settings
+       WHERE hypertable_schema = 'public' AND segmentby_column_index IS NOT NULL
+       GROUP BY hypertable_name`);
+    for (const t of tables.values()) if (t.hyper) t.hyper.segmentby = [];
+    for (const s of settings) if (tables.get(s.name)?.hyper) tables.get(s.name).hyper.segmentby = s.segmentby;
+  } catch (e) {
+    console.warn('[company] compression settings not read; compressed tables keep the decompression limit:', e.message);
+  }
+  return { keys, tables };
+}
+
+/** The company's machines as an SQL list, read once at the start (the company row is locked, so none is added meanwhile). */
+const machineList = ids => `(${ids.filter(Number.isSafeInteger).join(', ') || 'NULL'})`;
+
+/** Rows of `table` that are not another company's: its company_id is this one (or none), or its machine is. */
+function ownRows(ctx, table) {
+  const t = ctx.schema.tables.get(table);
+  if (table === 'companies') return `${col(table, 'id')} = $1 AND `;
+  if (t?.company) return `(${col(table, 'company_id')} = $1 OR ${col(table, 'company_id')} IS NULL) AND `;
+  if (t?.machine) return `(${col(table, 'machine_id')} IS NULL OR ${col(table, 'machine_id')} IN ${machineList(ctx.machines)}) AND `;
+  return '';
+}
+
+/** A built statement with the company id as $1 where it is used (rows kept by machine id alone do not use it). */
+const run = (ctx, sql) => ctx.client.query(sql, /\$1(?!\d)/.test(sql) ? [ctx.id] : []);
+
+async function exists(ctx, table, where) {
+  const { rows } = await run(ctx, `SELECT 1 FROM ${qi(table)} WHERE ${where} LIMIT 1`);
+  return rows.length > 0;
+}
+
+/**
+ * Delete the rows of `table` matching `where`, every row pointing at them first.
+ * ON DELETE SET NULL / SET DEFAULT is left to the database; RESTRICT stops the
+ * whole delete with the reason. A hypertable's rows went first (by machine), and
+ * a table this login may not delete from is left to its key's own rule. Children
+ * with delete triggers go after their siblings, and rows a trigger wrote on the
+ * way are cleared before this table's DELETE. Two tables pointing at each other
+ * (a program job and the backup file it made) cannot go one before the other:
+ * the reference back up the walk is cleared first. A self-reference goes in the
+ * one DELETE.
+ */
+async function purge(ctx, table, where, path = new Set()) {
+  const { keys, tables } = ctx.schema;
+  const walkable = name => { const t = tables.get(name); return !!t && t.deletable && !t.hyper; };
+  const inner = new Set(path).add(table);
+  const pointing = keys.filter(k => k.parent === table && k.child !== table && k.rule !== 'n' && k.rule !== 'd');
+  const children = pointing.filter(k => !path.has(k.child))
+    .sort((a, b) => Number(!!tables.get(a.child)?.triggered) - Number(!!tables.get(b.child)?.triggered));
+  const rowsOf = k => `${ownRows(ctx, k.child)}(${k.child_cols.map(c => col(k.child, c)).join(', ')}) IN `
+    + `(SELECT ${k.parent_cols.map(c => col(table, c)).join(', ')} FROM ${qi(table)} WHERE ${where})`;
+  for (const k of pointing.filter(k => path.has(k.child))) {
+    if (k.rule === 'r') {
+      if (await exists(ctx, k.child, rowsOf(k))) throw stoppedBy(k.child);
+      continue;
+    }
+    const nullable = k.child_cols.filter((c, i) => !k.child_notnull[i]);
+    if (walkable(k.child) && nullable.length) {
+      await run(ctx, `UPDATE ${qi(k.child)} SET ${qi(nullable[nullable.length - 1])} = NULL WHERE ${rowsOf(k)}`);
+    }
+  }
+  const triggersBefore = ctx.triggerRuns;
+  for (const k of children) {
+    if (k.rule !== 'r' && !walkable(k.child)) continue;
+    if (!(await exists(ctx, k.child, rowsOf(k)))) continue;           // nothing there: nothing below it either
+    if (k.rule === 'r') throw stoppedBy(k.child);
+    await purge(ctx, k.child, rowsOf(k), inner);
+  }
+  if (ctx.triggerRuns !== triggersBefore) {
+    for (const k of children) {
+      if (k.rule !== 'r' && walkable(k.child) && await exists(ctx, k.child, rowsOf(k))) await purge(ctx, k.child, rowsOf(k), inner);
+    }
+  }
+  const { rowCount } = await run(ctx, `DELETE FROM ${qi(table)} WHERE ${where}`);
+  if (rowCount && tables.get(table)?.triggered) ctx.triggerRuns += 1;
+}
+
+/* TimescaleDB stops a delete that would decompress more than its limit of rows
+   (100 000 by default). Lifted only while every match is on a compressed-by
+   column: then only this company's batches can be touched. */
+async function decompressionLimit(ctx, lifted) {
+  if (!ctx.timescale) return;
+  await ctx.client.query(lifted
+    ? 'SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0'
+    : 'SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction TO DEFAULT');
+}
+
+/** A hypertable's rows of the company: by company, by machine, or both — whichever it is compressed by. */
+async function purgeHypertable(ctx, name, t, machines) {
+  const { client, id } = ctx;
+  const { compressed, segmentby } = t.hyper;
+  const batchWide = c => !compressed || (!!segmentby && segmentby.includes(c));
+  const byCompany = t.company && batchWide('company_id');
+  const byMachine = t.machine && batchWide('machine_id');
+  await decompressionLimit(ctx, byCompany || byMachine);
+  if (byCompany || (!byMachine && t.company)) await client.query(`DELETE FROM ${qi(name)} WHERE ${col(name, 'company_id')} = $1`, [id]);
+  if (byMachine || (!byCompany && !t.company && t.machine)) {
+    for (const machine of machines) await client.query(`DELETE FROM ${qi(name)} WHERE ${col(name, 'machine_id')} = $1`, [machine]);
+  }
+}
+
+async function purgeCompany(ctx) {
+  const { client, schema: { keys, tables }, id } = ctx;
+  const ours = name => { const t = tables.get(name); return !!t && t.deletable && !t.hyper; };
+
+  // a RESTRICT key on one of the company's own rows is a stop: asked first, never swept past
+  const stops = keys.filter(k => k.rule === 'r' && (k.parent === 'companies' || tables.get(k.parent)?.company));
+  for (const k of stops) {
+    const parentRows = k.parent === 'companies' ? `${col('companies', 'id')} = $1` : `${col(k.parent, 'company_id')} = $1`;
+    const where = `(${k.child_cols.map(c => col(k.child, c)).join(', ')}) IN (SELECT ${k.parent_cols.map(c => col(k.parent, c)).join(', ')} FROM ${qi(k.parent)} WHERE ${parentRows})`;
+    if (await exists(ctx, k.child, where)) throw stoppedBy(k.child);
+  }
+  const stopped = new Set(stops.map(k => k.child));
+  const machines = tables.has('machines')
+    ? (await client.query('SELECT id FROM machines WHERE company_id = $1 ORDER BY id', [id])).rows.map(r => Number(r.id))
+    : [];
+  ctx.machines = machines;
+
+  // 1. machine history in hypertables
+  for (const [name, t] of tables) {
+    if (t.hyper && t.deletable && (t.company || t.machine) && !stopped.has(name)) await purgeHypertable(ctx, name, t, machines);
+  }
+  await decompressionLimit(ctx, false);
+
+  // 2. table by table: every table with a company_id, and rows kept by machine id with no key to
+  //    machines to reach them by (or no company set); tables with delete triggers after the rest,
+  //    then the company itself
+  const keyedToMachines = name => keys.some(k => k.child === name && k.parent === 'machines' && k.child_cols.length === 1 && k.child_cols[0] === 'machine_id');
+  const units = [];
+  for (const [name, t] of tables) {
+    if (!ours(name) || stopped.has(name)) continue;
+    if (t.company) units.push({ table: name, triggered: t.triggered, where: `${col(name, 'company_id')} = $1` });
+    if (t.machine && name !== 'machines' && machines.length && !keyedToMachines(name)) {
+      units.push({ table: name, triggered: t.triggered, where: `${ownRows(ctx, name)}${col(name, 'machine_id')} IN ${machineList(machines)}` });
+    }
+  }
+  units.sort((a, b) => Number(a.triggered) - Number(b.triggered));            // stable: by name within each
+  units.push({ table: 'companies', where: `${col('companies', 'id')} = $1` });
+  await inTurns(ctx, units);
+}
+
+/* A database rule can refuse a table whose turn came too early: the program-
+   gateway guard refuses while one of the machine's jobs is still open, and a
+   row another table holds stops its parent until that table's turn. Such a
+   table is undone to its savepoint and tried again after the rest; when a
+   whole round deletes nothing more, the first refusal of that round stands. */
+const IN_TURN = new Set(['23503', '23502', '23514', 'P0001', '55000']);
+async function inTurns(ctx, units) {
+  const { client } = ctx;
+  for (let pending = units; pending.length;) {
+    const later = [];
+    let reason = null;
+    for (const unit of pending) {
+      if (unit.table !== 'companies' && !(await exists(ctx, unit.table, unit.where))) continue;
+      await client.query('SAVEPOINT company_delete_step');
+      try {
+        await purge(ctx, unit.table, unit.where);
+        await client.query('RELEASE SAVEPOINT company_delete_step');
+      } catch (e) {
+        if (!IN_TURN.has(e?.code)) throw e;
+        await client.query('ROLLBACK TO SAVEPOINT company_delete_step');
+        await client.query('RELEASE SAVEPOINT company_delete_step');
+        later.push(unit);
+        reason = reason || e;
+      }
+    }
+    if (later.length === pending.length) throw reason;
+    pending = later;
+  }
+}
+
+const SNT_ACCOUNTS = `SELECT COUNT(*)::int AS n FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE r.role_name = 'SNT_SUPER'`;
+
+exports.permanentDelete = async (rawId) => {
+  const id = Number(rawId);
+  if (!Number.isSafeInteger(id) || id <= 0) throw { status: 400, message: 'Company id is not valid' };
+  const client = await db.connect();
+  let userIds = [];
+  let photos = [];
+  try {
+    const schema = await schemaOf(client);
+    const ctx = { client, schema, id, machines: [], timescale: [...schema.tables.values()].some(t => t.hyper), triggerRuns: 0 };
+    await client.query('BEGIN');
+    // waits a little for a row someone is writing, never for ever; a very large company may take minutes
+    await client.query(`SET LOCAL lock_timeout = '15s'`);
+    await client.query(`SET LOCAL statement_timeout = '10min'`);
+    const { rows: [company] } = await client.query('SELECT id FROM companies WHERE id = $1 FOR UPDATE', [id]);
+    if (!company) throw { status: 404, message: 'Company not found' };
+
+    const { rows: snt } = await client.query(
+      `SELECT 1 FROM users u JOIN user_roles ur ON ur.user_id = u.id JOIN roles r ON r.id = ur.role_id
+        WHERE u.company_id = $1 AND r.role_name = 'SNT_SUPER' LIMIT 1`, [id]);
+    if (snt.length) throw refused('This company holds an S&T super admin account, so it cannot be deleted.');
+    const sntBefore = (await client.query(SNT_ACCOUNTS)).rows[0].n;
+
+    userIds = (await client.query('SELECT id FROM users WHERE company_id = $1', [id])).rows.map(u => u.id);
+    if (schema.tables.get('media_assets')?.storage_key) {
+      photos = (await client.query('SELECT storage_key FROM media_assets WHERE company_id = $1', [id])).rows.map(r => r.storage_key);
+    }
+
+    await purgeCompany(ctx);
+
+    // nothing of S&T may go with a company, even through a key's own CASCADE
+    if ((await client.query(SNT_ACCOUNTS)).rows[0].n < sntBefore) {
+      throw refused('Deleting this company would remove an S&T super admin account, so nothing was deleted.');
+    }
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw deleteError(e, id);
   } finally {
     client.release();
   }
+  // signed-in people of the company are signed out; its photos leave storage (a file left behind is only space)
+  await require('../lib/auth-revision').invalidateUsers(userIds).catch(err => console.error('[company] sign-out after delete:', err.message));
+  const storage = require('../files/local-storage');
+  for (const key of photos) {
+    const at = String(key).lastIndexOf('/');
+    if (at <= 0) continue;
+    await storage.remove(key.slice(0, at), key.slice(at + 1)).catch(err => console.error('[company] photo not removed:', key, err.message));
+  }
 };
+
+/** What the person is told when the database stops the delete; the details go to the log. */
+function deleteError(e, id) {
+  if (e?.status) return e;
+  const at = e?.table ? words(e.table) : 'another table';
+  const log = reason => console.error(`[company] permanent delete stopped: ${reason}`, { company: id, code: e.code, table: e.table, constraint: e.constraint, detail: e.detail, where: e.where, message: e.message });
+  switch (e?.code) {
+    case '23503':
+      log('a row still points at the company');
+      return refused(`The company cannot be deleted: rows in ${at} still point at its records. Nothing was deleted.`);
+    case '23502': case '23514': case 'P0001': case '55000':
+      log('a database rule');
+      return refused(`The company cannot be deleted: a database rule on ${at} stopped it. Nothing was deleted.`);
+    case '53400':
+      log('the TimescaleDB decompression limit');
+      return refused('The company cannot be deleted in one step: its compressed machine history is too large. Nothing was deleted.');
+    case '55P03':
+      return { status: 409, code: 'COMPANY_BUSY', message: 'Its records are being written right now. Nothing was deleted — try again in a minute.' };
+    case '57014':
+      return { status: 503, expose: true, code: 'COMPANY_DELETE_SLOW', message: 'Deleting this company’s data took too long. Nothing was deleted — try again, or deactivate it instead.' };
+    default:
+      return e;
+  }
+}
+
+exports._internal = { ownRows, machineList, deleteError, schemaOf, purgeCompany };
