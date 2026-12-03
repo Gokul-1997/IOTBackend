@@ -380,7 +380,7 @@ describe('estimated production from measured running time', () => {
   });
 });
 
-/* 4 Dec 2026, the user: "operator photo added but the dashboard shows the name, not the photo". */
+/* 3 Dec 2026, the user: "operator photo added but the dashboard shows the name, not the photo". */
 describe('the operator’s photo', () => {
   test('each row and each ranking entry carries it; an operator with none has null', async () => {
     const photo = '/api/files/companies/4/images/operators/6b1f8f2e-2b1c-4c1e-9a7a-3f0b9d2c1e44.png';

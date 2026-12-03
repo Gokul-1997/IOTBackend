@@ -397,7 +397,7 @@ exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
       image_url:         m.image_url,
 
       operator_name: operatorMap[m.id]?.operator_name || '--',
-      // the operator's photo beside the name (4 Dec 2026, the user: "operator photo added but the dashboard shows the name, not the photo")
+      // the operator's photo beside the name (3 Dec 2026, the user: "operator photo added but the dashboard shows the name, not the photo")
       operator_photo_url: operatorMap[m.id]?.photo_url || null,
 
       part_name:    job.part_name    || null,

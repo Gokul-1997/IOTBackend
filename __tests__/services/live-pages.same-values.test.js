@@ -49,7 +49,7 @@ test('the card and the machine page carry the same Part No', async () => {
   expect(card.operator_name).toBe(page.operator.operator_name);
 });
 
-/* 4 Dec 2026, the user: "operator photo added but the dashboard shows the name, not the photo". */
+/* 3 Dec 2026, the user: "operator photo added but the dashboard shows the name, not the photo". */
 test('the card and the machine page carry the operator\u2019s photo with the name; none is null', async () => {
   given('PN-45-1002');
   const { card, page } = await bothPages();
