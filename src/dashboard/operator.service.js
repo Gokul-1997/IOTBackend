@@ -79,7 +79,7 @@ async function assignments({ companyId, start, end, machineId, operatorId, searc
     : '';
 
   const { rows } = await pool.query(
-    `SELECT op.id AS operator_id, op.operator_code, op.operator_name, op.skill_level,
+    `SELECT op.id AS operator_id, op.operator_code, op.operator_name, op.skill_level, op.photo_url,
             a.machine_id,
             (SELECT string_agg(DISTINCT s.shift_name, ', ')
                FROM operator_shift_assignments osa
@@ -97,7 +97,7 @@ async function assignments({ companyId, start, end, machineId, operatorId, searc
         ${mf}
       WHERE op.company_id = $1 AND op.is_active = TRUE
         ${of}${sf}
-      GROUP BY op.id, op.operator_code, op.operator_name, op.skill_level, a.machine_id`,
+      GROUP BY op.id, op.operator_code, op.operator_name, op.skill_level, op.photo_url, a.machine_id`,
     params
   );
   return rows;
@@ -168,6 +168,7 @@ function derive(op, machines) {
     operator_id:      op.operator_id,
     operator_code:    op.operator_code,
     operator_name:    (op.operator_name || '').trim(),
+    photo_url:        op.photo_url || null,
     skill_level:      op.skill_level,
     shift_name:       op.shift_name || null,
     machines:         machines.map(m => ({ id: m.machine_id, name: m.machine_serial_no })),
@@ -271,6 +272,7 @@ function leaders(rows, field, keep = () => true) {
   const pick = r => ({
     operator_id: r.operator_id,
     operator_name: r.operator_name,
+    photo_url: r.photo_url || null,
     value: r[field],
     availability_pct: r.availability_pct,
     efficiency_pct: r.efficiency_pct,

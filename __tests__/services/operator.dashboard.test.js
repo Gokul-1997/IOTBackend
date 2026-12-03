@@ -379,3 +379,16 @@ describe('estimated production from measured running time', () => {
     expect(svc.productionEstimate([{ run_seconds: 3600, component_cycle_seconds: 60 }, { run_seconds: 1800, component_cycle_seconds: null }]).estimated_production).toBeNull();
   });
 });
+
+/* 4 Dec 2026, the user: "operator photo added but the dashboard shows the name, not the photo". */
+describe('the operator’s photo', () => {
+  test('each row and each ranking entry carries it; an operator with none has null', async () => {
+    const photo = '/api/files/companies/4/images/operators/6b1f8f2e-2b1c-4c1e-9a7a-3f0b9d2c1e44.png';
+    queue([link({ photo_url: photo }), link({ operator_id: 2, operator_code: 'OP2', operator_name: 'B. Ravi', machine_id: 11 })],
+          [machine(), machine({ machine_id: 11, machine_serial_no: 'VMC-11' })]);
+    const d = await svc.getOperators({ company_id });
+    const byName = Object.fromEntries(d.operators.data.map(r => [r.operator_name, r.photo_url]));
+    expect(byName).toEqual({ 'A. Kumar': photo, 'B. Ravi': null });
+    expect(mockDb.calls()[0].text).toMatch(/op\.photo_url/);
+  });
+});

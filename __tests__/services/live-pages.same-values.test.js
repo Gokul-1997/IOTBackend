@@ -18,6 +18,7 @@ jest.mock('../../src/db', () => ({
 
 const svc = require('../../src/dashboard/dashboard.service');
 
+const PHOTO = '/api/files/companies/4/images/operators/6b1f8f2e-2b1c-4c1e-9a7a-3f0b9d2c1e44.png';
 const LIST_JOB = /SELECT j\.machine_id, j\.part_name, j\.component_id, c\.part_number, j\.target_qty\s+FROM machine_current_job j/;
 const PAGE_JOB = /FROM machine_current_job j\s+LEFT JOIN components c ON c\.id = j\.component_id\s+WHERE j\.machine_id = \$1/;
 
@@ -27,8 +28,8 @@ function given(partNumber) {
     [/FROM shifts/, [{ id: 1, shift_code: 'DAY', start_time: '00:00:00', end_time: '23:59:59', break_minutes: 0 }]],
     [/SELECT id,machine_serial_no,image_url\s+FROM machines/, [{ id: 25, machine_serial_no: 'HMC - 7 - F', image_url: null }]],
     [/FROM machines\s+WHERE id = \$1 AND company_id = \$2/, [{ id: 25, machine_serial_no: 'HMC - 7 - F', image_url: null }]],
-    [/DISTINCT ON \(oma\.machine_id\)/, [{ machine_id: 25, operator_name: 'Bala Murugan' }]],
-    [/SELECT o\.operator_name, o\.operator_code/, [{ operator_name: 'Bala Murugan', operator_code: 'EMP-25' }]],
+    [/DISTINCT ON \(oma\.machine_id\)/, [{ machine_id: 25, operator_name: 'Bala Murugan', photo_url: PHOTO }]],
+    [/SELECT o\.operator_name, o\.operator_code/, [{ operator_name: 'Bala Murugan', operator_code: 'EMP-25', photo_url: PHOTO }]],
     [LIST_JOB, [{ machine_id: 25, part_name: 'Turbine housing', component_id: 7, part_number: partNumber, target_qty: 60 }]],
     [PAGE_JOB, [{ part_name: 'Turbine housing', component_id: 7, part_number: partNumber, target: 60, multiplication_factor: 1 }]]
   );
@@ -46,6 +47,21 @@ test('the card and the machine page carry the same Part No', async () => {
   expect(card.part_number).toBe(page.job.part_number);
   expect(card.part_name).toBe(page.job.part_name);
   expect(card.operator_name).toBe(page.operator.operator_name);
+});
+
+/* 4 Dec 2026, the user: "operator photo added but the dashboard shows the name, not the photo". */
+test('the card and the machine page carry the operator\u2019s photo with the name; none is null', async () => {
+  given('PN-45-1002');
+  const { card, page } = await bothPages();
+  expect(card.operator_photo_url).toBe(PHOTO);
+  expect(page.operator).toEqual({ operator_name: 'Bala Murugan', employee_id: 'EMP-25', photo_url: PHOTO });
+  expect(calls.find(c => /DISTINCT ON \(oma\.machine_id\)/.test(c.text)).text).toMatch(/o\.photo_url/);
+
+  answers[3][1] = [{ machine_id: 25, operator_name: 'Bala Murugan', photo_url: null }];
+  answers[4][1] = [{ operator_name: 'Bala Murugan', operator_code: 'EMP-25', photo_url: null }];
+  const none = await bothPages();
+  expect(none.card.operator_photo_url).toBeNull();
+  expect(none.page.operator.photo_url).toBeNull();
 });
 
 test('a component without a part number has none on either page; component_id stays what each sent before', async () => {

@@ -87,7 +87,7 @@ async function getAsset(company, filename, client = db, kind = 'machines') {
    company's picture, everyone of the company — it is in every page's header. */
 const PICTURE_READERS = {
   operators: ['page:operators:view', 'page:operators:create', 'page:operators:edit', 'page:assignments:view',
-    'page:dashboard:operator', 'page:analytics-operators:view'],
+    'page:dashboard:operator', 'page:dashboard:live:view', 'page:analytics-operators:view'],
   company: null
 };
 async function authorizeRead(user, company, filename, kind = 'machines') {

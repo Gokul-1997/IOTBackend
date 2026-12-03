@@ -145,7 +145,8 @@ exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
   const { rows: operatorRows } = await db.query(`
     SELECT DISTINCT ON (oma.machine_id)
       oma.machine_id,
-      o.operator_name
+      o.operator_name,
+      o.photo_url
     FROM operator_machine_assignments oma
     JOIN operator_shift_assignments osa
       ON osa.operator_id=oma.operator_id
@@ -162,7 +163,7 @@ exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
 
   const operatorMap = {};
   operatorRows.forEach(r => {
-    operatorMap[r.machine_id] = r.operator_name;
+    operatorMap[r.machine_id] = r;
   });
 
   /* ================= CURRENT JOB ================= */
@@ -395,7 +396,9 @@ exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
       machine_serial_no: m.machine_serial_no,
       image_url:         m.image_url,
 
-      operator_name: operatorMap[m.id] || '--',
+      operator_name: operatorMap[m.id]?.operator_name || '--',
+      // the operator's photo beside the name (4 Dec 2026, the user: "operator photo added but the dashboard shows the name, not the photo")
+      operator_photo_url: operatorMap[m.id]?.photo_url || null,
 
       part_name:    job.part_name    || null,
       component_id: job.component_id || null,
@@ -506,7 +509,7 @@ exports.machineDetail = async (plantId, machineId, companyId) => {
     /* ================= OPERATOR ================= */
  
     const { rows: operatorRows } = await db.query(`
-      SELECT o.operator_name, o.operator_code
+      SELECT o.operator_name, o.operator_code, o.photo_url
       FROM operator_machine_assignments a
       JOIN operator_shift_assignments osa
         ON osa.operator_id = a.operator_id
@@ -820,7 +823,8 @@ exports.machineDetail = async (plantId, machineId, companyId) => {
 
       operator: {
         operator_name: operator?.operator_name || '--',
-        employee_id:   operator?.operator_code || '--'
+        employee_id:   operator?.operator_code || '--',
+        photo_url:     operator?.photo_url || null
       },
 
       job: {
