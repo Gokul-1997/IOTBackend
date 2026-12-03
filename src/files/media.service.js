@@ -3,7 +3,7 @@ const db = require('../db');
 const local = require('./local-storage');
 const access = require('../middleware/access.middleware');
 const { effectivePlantId, idOrNull, resolvePlantId } = require('../lib/plant-scope');
-const { MAX_BYTES, ALLOWED_MIME, FILE_PATTERN, URL_PATTERN, KINDS, KIND_URL_PATTERN, directory, fileUrl, typeOf } = require('./image-types');
+const { MAX_BYTES, MAX_SIDE, ALLOWED_MIME, FILE_PATTERN, URL_PATTERN, KINDS, KIND_URL_PATTERN, directory, fileUrl, typeOf, imageSize } = require('./image-types');
 const READ_PERMISSIONS = ['page:machines:view', 'page:machines:create', 'page:machines:edit',
   'page:dashboard:view', 'page:dashboard:live:view', 'page:quality:view', 'page:analytics-maintenance:view'];
 
@@ -40,10 +40,18 @@ function checkImage(file) {
   }
   const type = typeOf(file.buffer);
   if (!type || type.mime !== file.mimetype) throw { status: 400, message: 'File content must match its JPEG, PNG or WebP image type', code: 'INVALID_IMAGE_CONTENT' };
+  const size = imageSize(file.buffer);
+  if (!size || !size.width || !size.height) throw { status: 400, message: 'File content must be a whole JPEG, PNG or WebP image', code: 'INVALID_IMAGE_CONTENT' };
+  if (Math.max(size.width, size.height) > MAX_SIDE) {
+    throw { status: 400, code: 'IMAGE_TOO_MANY_PIXELS',
+      message: `Image is ${size.width} × ${size.height} pixels; at most ${MAX_SIDE} on its longest side is kept. Reload the page and choose it again: it is framed and made smaller before it is uploaded.` };
+  }
+  return size;
 }
 
 async function storeImage(user, company, file, kind, plant) {
   const type = typeOf(file.buffer);
+  const size = imageSize(file.buffer);
   const id = crypto.randomUUID();
   const filename = `${id}.${type.extension}`;
   const relative = directory(company, kind);
@@ -61,7 +69,8 @@ async function storeImage(user, company, file, kind, plant) {
     await local.remove(relative, filename).catch(() => {});
     throw error;
   }
-  return { id, filename, mime_type: type.mime, size_bytes: file.buffer.length, fileUrl: fileUrl(company, filename, kind) };
+  return { id, filename, mime_type: type.mime, size_bytes: file.buffer.length, width: size?.width ?? null, height: size?.height ?? null,
+    fileUrl: fileUrl(company, filename, kind) };
 }
 
 function parseReference(value) {
@@ -158,5 +167,5 @@ async function validatePictureReference({ user, imageUrl, kind, existingUrl, cli
   return imageUrl;
 }
 
-module.exports = { MAX_BYTES, ALLOWED_MIME, READ_PERMISSIONS, FILE_PATTERN, KINDS, requireCompany, directory, fileUrl, typeOf,
+module.exports = { MAX_BYTES, MAX_SIDE, ALLOWED_MIME, READ_PERMISSIONS, FILE_PATTERN, KINDS, requireCompany, directory, fileUrl, typeOf, checkImage,
   uploadMachineImage, uploadPicture, parseReference, authorizeRead, validateImageReference, validatePictureReference };

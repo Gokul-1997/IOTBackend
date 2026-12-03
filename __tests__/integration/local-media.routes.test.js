@@ -94,6 +94,17 @@ test('rejects SVG and oversized uploads with clear errors', async () => {
   expect(mockDb.calls()).toHaveLength(0);
 });
 
+/* 3 Dec 2026: the app makes photos small before uploading them; a huge one sent any other way is refused */
+test('refuses a picture over 2560 pixels on its longest side, without a disk write', async () => {
+  const big = Buffer.from(PNG);
+  big.writeUInt32BE(4032, 16); big.writeUInt32BE(3024, 20);           // the header's width and height
+  const res = await upload(big, 'image/png');
+  expect([res.status, res.body.code]).toEqual([400, 'IMAGE_TOO_MANY_PIXELS']);
+  expect(res.body.message).toMatch(/^Image is 4032 × 3024 pixels/);
+  expect(mockDb.calls()).toHaveLength(0);
+  expect(fs.existsSync(path.join(root, 'company-4'))).toBe(false);
+});
+
 test('plant-bound uploader cannot spoof a different plant', async () => {
   const res = await request(app).post('/api/upload').field('plant_id', '9').attach('file', PNG, { filename: 'm.png', contentType: 'image/png' });
   expect(res.status).toBe(403);

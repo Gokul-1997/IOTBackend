@@ -27,4 +27,52 @@ function typeOf(buffer) {
   return null;
 }
 
-module.exports = { MAX_BYTES, ALLOWED_MIME, FILE_PATTERN, URL_PATTERN, KINDS, KIND_URL_PATTERN, directory, fileUrl, typeOf };
+/* No side longer than this is kept (3 Dec 2026, the user: "a high-resolution
+   image makes pages load slowly"). The app frames a photo and makes it small
+   before it is uploaded — 1600 × 1200 at most — so only a picture sent some
+   other way (an old page left open, a script) comes near it; a huge one would
+   make every screen that shows it slow, and a phone's browser give up. */
+const MAX_SIDE = 2560;
+
+/** Width and height from the picture's own header, without decoding it; null when the header is not whole. */
+function imageSize(buffer) {
+  const type = typeOf(buffer);
+  if (!type) return null;
+  if (type.mime === 'image/png') return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20) };
+  return type.mime === 'image/webp' ? webpSize(buffer) : jpegSize(buffer);
+}
+
+function jpegSize(buffer) {
+  let offset = 2;
+  while (offset + 4 <= buffer.length) {
+    if (buffer[offset] !== 0xff) return null;
+    const marker = buffer[offset + 1];
+    if (marker === 0xff) { offset += 1; continue; }                                        // fill byte
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) { offset += 2; continue; }  // markers with no length
+    if (marker === 0xd9 || marker === 0xda) return null;                                   // image data before any frame header
+    const length = buffer.readUInt16BE(offset + 2);
+    if (length < 2) return null;
+    // SOF0–SOF15 carry the size; C4 (tables), C8 (reserved) and CC (arithmetic) do not
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      if (offset + 9 > buffer.length) return null;
+      return { width: buffer.readUInt16BE(offset + 7), height: buffer.readUInt16BE(offset + 5) };
+    }
+    offset += 2 + length;
+  }
+  return null;
+}
+
+function webpSize(buffer) {
+  const chunk = buffer.toString('ascii', 12, 16);
+  if (chunk === 'VP8X' && buffer.length >= 30) return { width: 1 + buffer.readUIntLE(24, 3), height: 1 + buffer.readUIntLE(27, 3) };
+  if (chunk === 'VP8 ' && buffer.length >= 30 && buffer[23] === 0x9d && buffer[24] === 0x01 && buffer[25] === 0x2a) {
+    return { width: buffer.readUInt16LE(26) & 0x3fff, height: buffer.readUInt16LE(28) & 0x3fff };
+  }
+  if (chunk === 'VP8L' && buffer.length >= 25 && buffer[20] === 0x2f) {
+    const bits = buffer.readUInt32LE(21);
+    return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
+  }
+  return null;
+}
+
+module.exports = { MAX_BYTES, MAX_SIDE, ALLOWED_MIME, FILE_PATTERN, URL_PATTERN, KINDS, KIND_URL_PATTERN, directory, fileUrl, typeOf, imageSize };
