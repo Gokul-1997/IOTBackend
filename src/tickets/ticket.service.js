@@ -141,14 +141,42 @@ exports.getTicketById = async (id, company_id, plant_id = null) => {
   return { ...ticketRes.rows[0], history: historyRes.rows };
 };
 
-exports.createTicket = async ({ company_id, machine_id, alarm_id, title, description, issue_type, priority, assigned_to, created_by, plant_id = null }) => {
-  if (!machine_id || !title) throw { status: 400, message: 'machine_id and title are required' };
-  await ownedOrThrow(company_id, { machine_id, alarm_id, assigned_to });
+/* One ticket per machine (3 Dec 2026, the user: "in maintenance also I need
+   to select multiple machines"): machine_ids raises the same ticket on each,
+   in one transaction, and the answer is the list. machine_id (the web's alarm
+   dialog, the mobile app) stays one ticket, answered as before. A ticket from
+   an alarm is on that alarm's machine only. */
+exports.createTicket = async ({ company_id, machine_id, machine_ids, alarm_id, title, description, issue_type, priority, assigned_to, created_by, plant_id = null }) => {
+  const many = Array.isArray(machine_ids);
+  const machines = many ? [...new Set(machine_ids.map(Number))] : (machine_id ? [machine_id] : []);
+  if (!machines.length || !title) {
+    throw { status: 400, message: many ? 'Choose at least one machine and enter a title' : 'machine_id and title are required' };
+  }
+  if (machines.length > 100) throw { status: 400, message: 'Choose at most 100 machines at once' };
+  if (alarm_id && machines.length > 1) throw { status: 400, message: 'A ticket from an alarm is on that alarm\'s machine only' };
+  await ownedOrThrow(company_id, { machine_ids: machines, alarm_id, assigned_to });
+  const kind = toIssueType(issue_type);
+  const level = toPriority(priority);
 
   const client = await db.connect();
   try {
     await client.query('BEGIN');
+    const tickets = [];
+    for (const machine of machines) {
+      tickets.push(await insertTicket(client, { company_id, machine_id: machine, alarm_id, title, description, issue_type: kind, priority: level, assigned_to, created_by, plant_id }));
+    }
+    await client.query('COMMIT');
+    return many ? tickets : tickets[0];
+  } catch (e) {
+    await client.query('ROLLBACK');
+    throw e;
+  } finally {
+    client.release();
+  }
+};
 
+/** One ticket on one machine, inside the caller's transaction. */
+async function insertTicket(client, { company_id, machine_id, alarm_id, title, description, issue_type, priority, assigned_to, created_by, plant_id }) {
     /* One open ticket per alarm (29 Oct 2026). Raising a ticket from an
        alarm made a new one every time — after a reload, from a second
        person, from the phone — so one fault became several tickets. The
@@ -181,7 +209,7 @@ exports.createTicket = async ({ company_id, machine_id, alarm_id, title, descrip
          (SELECT 1 FROM machines WHERE id=$2 AND company_id=$1 AND plant_id=$11)
          AND ($9::int IS NULL OR EXISTS (SELECT 1 FROM users WHERE id=$9 AND company_id=$1 AND is_active=TRUE AND (plant_id=$11 OR plant_id IS NULL)))`} RETURNING *`,
       [company_id, machine_id, alarm_id || null, title, description || null,
-       toIssueType(issue_type), toPriority(priority), status, assigned_to || null, created_by, ...(plant_id == null ? [] : [plant_id])]
+       issue_type, priority, status, assigned_to || null, created_by, ...(plant_id == null ? [] : [plant_id])]
     );
     if (!res.rows.length) throw { status: 404, message: 'Machine not found in your plant' };
     const ticket = res.rows[0];
@@ -191,16 +219,8 @@ exports.createTicket = async ({ company_id, machine_id, alarm_id, title, descrip
        VALUES ($1, NULL, $2, 'Ticket created', $3)`,
       [ticket.id, status, created_by]
     );
-
-    await client.query('COMMIT');
     return ticket;
-  } catch (e) {
-    await client.query('ROLLBACK');
-    throw e;
-  } finally {
-    client.release();
-  }
-};
+}
 
 exports.updateTicket = async (id, company_id, fields, plant_id = null) => {
   const { title, description, issue_type, priority, parts_used, downtime_minutes } = fields;
@@ -297,6 +317,14 @@ exports.updateTicketStatus = async (id, company_id, { status, note, changed_by, 
     }
 
     await client.query('COMMIT');
+    /* A schedule's ticket done: its next one is raised at once (3 Dec 2026),
+       not at the next 15-minute tick. Best effort — the tick catches up. */
+    const scheduleId = currentRes.rows[0].schedule_id;
+    if (scheduleId && (status === 'RESOLVED' || status === 'CLOSED')) {
+      await require('../maintenance/periodic-engine.service')
+        .evaluateCompany(company_id, { createdBy: changed_by, scheduleId })
+        .catch(err => console.error('Periodic engine after a schedule ticket was done:', err.message));
+    }
     return updateRes.rows[0];
   } catch (e) {
     await client.query('ROLLBACK');

@@ -19,6 +19,7 @@ const { idOrNull } = require('../lib/plant-scope');
 const { parsePart, when } = require('./parts');
 const { tableQuery } = require('../lib/table-query');
 const { machineOrder } = require('../lib/machine-order');
+const { priorityFor } = require('../maintenance/periodic-engine.service');
 
 /* The Tickets table's header (lib/table-query.js, 29 Oct 2026). */
 const HEAD = {
@@ -264,8 +265,9 @@ async function upcoming(companyId, machineId, limit = 50) {   // enough for the 
           AND s.is_active = TRUE AND s.frequency IS NOT NULL
           AND s.next_due_at IS NOT NULL AND s.next_due_at < NOW() + INTERVAL '32 days'
           AND ($2::int IS NULL OR s.machine_id = $2)
+          -- a schedule's next occurrence before its ticket is raised; one already done is not upcoming
           AND NOT EXISTS (SELECT 1 FROM maintenance_tickets mt
-                           WHERE mt.schedule_id = s.id AND mt.due_date = s.next_due_at AND mt.status = ANY($3))
+                           WHERE mt.schedule_id = s.id AND mt.due_date = s.next_due_at)
      ) next_up
       ORDER BY due_date, ticket_id NULLS LAST, schedule_id
       LIMIT $4`,
@@ -475,11 +477,18 @@ exports.listSchedules = async ({ company_id, machine_id }) => {
  * that starts next Monday should raise its first ticket next Monday.
  */
 exports.upsertSchedule = async ({
-  id, company_id, machine_id, title, description, frequency,
+  id, company_id, machine_id, machine_ids, title, description, frequency,
   next_due_at, grace_days, assigned_user_id, checklist, is_active, user_id
 }) => {
-  const machineId = parseMachineId(machine_id);
-  if (!machineId)          throw httpError('machine_id is required', 400);
+  /* One schedule per machine (3 Dec 2026, the user: "in maintenance also I
+     need to select multiple machines"): machine_ids on a new schedule makes
+     the same plan for each, in one transaction, and the answer is the list.
+     An edit is one schedule on one machine. */
+  const many = !id && Array.isArray(machine_ids);
+  const machineIds = many ? [...new Set(machine_ids.map(parseMachineId))] : [parseMachineId(machine_id)];
+  if (!machineIds.length || machineIds.some(m => !m)) throw httpError(many ? 'Choose at least one machine' : 'machine_id is required', 400);
+  if (machineIds.length > 100) throw httpError('Choose at most 100 machines at once', 400);
+  const machineId = machineIds[0];
   if (!title?.trim())      throw httpError('title is required', 400);
   if (!FREQUENCIES.includes(String(frequency).toUpperCase())) {
     throw httpError(`frequency must be one of ${FREQUENCIES.join(', ')}`, 400);
@@ -493,13 +502,13 @@ exports.upsertSchedule = async ({
     throw httpError('grace_days must be a whole number of days between 0 and 365', 400);
   }
 
-  // The machine has to belong to the caller's company; without this a
+  // The machines have to belong to the caller's company; without this a
   // schedule could be hung off another tenant's machine.
   const { rowCount: ok } = await pool.query(
-    `SELECT 1 FROM machines WHERE id = $1 AND company_id = $2${plantSql('id')}`,
-    [machineId, company_id]
+    `SELECT 1 FROM machines WHERE id = ANY($1::int[]) AND company_id = $2${plantSql('id')}`,
+    [machineIds, company_id]
   );
-  if (!ok) throw httpError('Machine not found or access denied', 404);
+  if (ok !== machineIds.length) throw httpError('Machine not found or access denied', 404);
 
   const assignee = idOrNull(assigned_user_id, 'Assignee');
   if (assignee) {
@@ -511,20 +520,36 @@ exports.upsertSchedule = async ({
   }
 
   if (id) {
-    const { rows, rowCount } = await pool.query(
-      `UPDATE maintenance_schedules
-          SET machine_id = $3, title = $4, description = $5, frequency = $6,
-              next_due_at = $7, grace_days = $8, assigned_user_id = $9,
-              checklist = $10, is_active = $11, updated_at = NOW()
-        WHERE id = $1 AND company_id = $2${plantSql('machine_id')}
-        RETURNING *`,
-      [id, company_id, machineId, title.trim(), description || null,
-       String(frequency).toUpperCase(), next_due_at, grace,
-       assignee, checklist ? JSON.stringify(checklist) : null,
-       is_active !== false]
-    );
-    if (!rowCount) throw httpError('Schedule not found or access denied', 404);
-    return rows[0];
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: [before] } = await client.query(
+        `SELECT next_due_at FROM maintenance_schedules WHERE id = $1 AND company_id = $2${plantSql('machine_id')} FOR UPDATE`,
+        [id, company_id]);
+      if (!before) throw httpError('Schedule not found or access denied', 404);
+      const { rows } = await client.query(
+        `UPDATE maintenance_schedules
+            SET machine_id = $3, title = $4, description = $5, frequency = $6,
+                next_due_at = $7, grace_days = $8, assigned_user_id = $9,
+                checklist = $10, is_active = $11, updated_at = NOW()
+          WHERE id = $1 AND company_id = $2
+          RETURNING *`,
+        [id, company_id, machineId, title.trim(), description || null,
+         String(frequency).toUpperCase(), next_due_at, grace,
+         assignee, checklist ? JSON.stringify(checklist) : null,
+         is_active !== false]
+      );
+      // its next ticket, not started yet, follows the edit (or goes, when the schedule is stopped)
+      if (is_active === false) await dropReadyTicket(client, id, company_id);
+      else await moveReadyTicket(client, rows[0], before.next_due_at);
+      await client.query('COMMIT');
+      return rows[0];
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally {
+      client.release();
+    }
   }
 
   const { rows } = await pool.query(
@@ -532,14 +557,16 @@ exports.upsertSchedule = async ({
        (company_id, machine_id, title, description, maintenance_type, frequency,
         scheduled_at, next_due_at, grace_days, assigned_user_id, checklist,
         is_active, created_by)
-     VALUES ($1,$2,$3,$4,'PREVENTIVE',$5,$6,$6,$7,$8,$9,$10,$11)
+     SELECT $1, m.id, $3, $4, 'PREVENTIVE', $5, $6, $6, $7, $8, $9, $10, $11
+       FROM unnest($2::int[]) WITH ORDINALITY AS m(id, n)
+      ORDER BY m.n
      RETURNING *`,
-    [company_id, machineId, title.trim(), description || null,
+    [company_id, machineIds, title.trim(), description || null,
      String(frequency).toUpperCase(), next_due_at, grace,
      assignee, checklist ? JSON.stringify(checklist) : null,
      is_active !== false, user_id]
   );
-  return rows[0];
+  return many ? rows : rows[0];
 };
 
 /**
@@ -550,13 +577,59 @@ exports.upsertSchedule = async ({
  * every past occurrence and quietly rewrite last quarter's numbers.
  */
 exports.deleteSchedule = async ({ id, company_id }) => {
-  const { rowCount } = await pool.query(
-    `UPDATE maintenance_schedules
-        SET is_active = FALSE, updated_at = NOW()
-      WHERE id = $1 AND company_id = $2${plantSql('machine_id')}`,
-    [id, company_id]
-  );
-  if (!rowCount) throw httpError('Schedule not found or access denied', 404);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rowCount } = await client.query(
+      `UPDATE maintenance_schedules
+          SET is_active = FALSE, updated_at = NOW()
+        WHERE id = $1 AND company_id = $2${plantSql('machine_id')}`,
+      [id, company_id]
+    );
+    if (!rowCount) throw httpError('Schedule not found or access denied', 404);
+    await dropReadyTicket(client, id, company_id);
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
 };
+
+/*
+ * A schedule's next ticket is raised ahead of its date (the periodic engine,
+ * 3 Dec 2026). While nobody has started it, it is still part of the plan:
+ * editing the schedule moves it (machine, title, date, technician), stopping
+ * the schedule removes it. One being worked on, done, or already due is the
+ * record of real work and is never touched.
+ */
+async function moveReadyTicket(client, schedule, previousDueAt) {
+  // the new date already has its ticket: the one at the old date is no longer the next one
+  await client.query(
+    `DELETE FROM maintenance_tickets r
+      WHERE r.schedule_id = $1 AND r.company_id = $2 AND r.due_date = $3 AND r.due_date > NOW()
+        AND r.status IN ('OPEN', 'ASSIGNED')
+        AND EXISTS (SELECT 1 FROM maintenance_tickets o WHERE o.schedule_id = $1 AND o.due_date = $4 AND o.id <> r.id)`,
+    [schedule.id, schedule.company_id, previousDueAt, schedule.next_due_at]
+  );
+  await client.query(
+    `UPDATE maintenance_tickets
+        SET machine_id = $3, title = $4, description = $5, due_date = $6, assigned_to = $7,
+            priority = $8, status = CASE WHEN $7::int IS NULL THEN 'OPEN' ELSE 'ASSIGNED' END::ticket_status, updated_at = NOW()
+      WHERE schedule_id = $1 AND company_id = $2 AND due_date = $9 AND due_date > NOW()
+        AND status IN ('OPEN', 'ASSIGNED')`,
+    [schedule.id, schedule.company_id, schedule.machine_id, schedule.title, schedule.description,
+     schedule.next_due_at, schedule.assigned_user_id, priorityFor(schedule.frequency), previousDueAt]
+  );
+}
+
+async function dropReadyTicket(client, scheduleId, companyId) {
+  await client.query(
+    `DELETE FROM maintenance_tickets
+      WHERE schedule_id = $1 AND company_id = $2 AND due_date > NOW() AND status IN ('OPEN', 'ASSIGNED')`,
+    [scheduleId, companyId]
+  );
+}
 
 exports.FREQUENCIES = FREQUENCIES;

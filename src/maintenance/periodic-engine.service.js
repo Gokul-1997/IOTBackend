@@ -78,26 +78,35 @@ exports.evaluateCompany = async (companyId, { createdBy = null, scheduleId = nul
     await client.query('BEGIN');
 
     /*
-     * Take the due schedules under a row lock for the duration of the
-     * transaction. Two cluster instances ticking together would otherwise
-     * both read the same rows as due, both insert, and both advance —
+     * Take the schedules with work to do under a row lock for the duration
+     * of the transaction. Two cluster instances ticking together would
+     * otherwise both read the same rows, both insert, and both advance —
      * the unique index would reject the second insert, but the second
      * advance would still skip an occurrence. SKIP LOCKED lets the other
      * instance move on to different schedules instead of waiting.
+     *
+     * Work to do: an occurrence has come due, or the next occurrence has no
+     * ticket being worked — none raised yet (a schedule just saved), or done
+     * before its date (3 Dec 2026, the user: "I created three tickets but
+     * they are not shown in Schedule Tickets" — a schedule's next ticket only
+     * appeared on the day it fell due).
      */
     const { rows: due } = await client.query(
-      `SELECT id, machine_id, title, description, frequency, next_due_at,
-              assigned_user_id, grace_days, maintenance_type
-         FROM maintenance_schedules
-        WHERE company_id = $1
-          AND is_active = TRUE
-          AND frequency IS NOT NULL
-          AND next_due_at IS NOT NULL
-          AND next_due_at <= NOW()
-          AND ($2::int IS NULL OR id = $2)
-        ORDER BY next_due_at
-        FOR UPDATE SKIP LOCKED`,
-      [companyId, scheduleId]
+      `SELECT s.id, s.machine_id, s.title, s.description, s.frequency, s.next_due_at,
+              s.assigned_user_id, s.grace_days, s.maintenance_type
+         FROM maintenance_schedules s
+        WHERE s.company_id = $1
+          AND s.is_active = TRUE
+          AND s.frequency IS NOT NULL
+          AND s.next_due_at IS NOT NULL
+          AND ($2::int IS NULL OR s.id = $2)
+          AND (s.next_due_at <= NOW()
+               OR NOT EXISTS (SELECT 1 FROM maintenance_tickets mt
+                               WHERE mt.schedule_id = s.id AND mt.due_date = s.next_due_at
+                                 AND mt.status = ANY($3)))
+        ORDER BY s.next_due_at
+        FOR UPDATE OF s SKIP LOCKED`,
+      [companyId, scheduleId, LIVE_STATUSES]
     );
 
     for (const schedule of due) {
@@ -112,14 +121,18 @@ exports.evaluateCompany = async (companyId, { createdBy = null, scheduleId = nul
       }
 
       /*
-       * Work forward from next_due_at in frequency steps until we reach
-       * the future, raising a ticket for each occurrence passed. This is
-       * what stops missed occurrences from vanishing.
+       * Work forward from next_due_at in frequency steps: every occurrence
+       * gets one ticket (never a second one, whatever became of the first),
+       * occurrences that have come due are passed — so missed ones do not
+       * vanish — and so is a future one already done. The walk stops at the
+       * first future occurrence still to be done: its ticket is raised now,
+       * so a schedule's next ticket is in Schedule Tickets, Upcoming
+       * Maintenance and the tiles from the moment the schedule is saved.
        */
       let dueAt = new Date(schedule.next_due_at);
       let steps = 0;
 
-      while (dueAt <= new Date() && steps < MAX_CATCHUP_PER_PASS) {
+      while (steps < MAX_CATCHUP_PER_PASS) {
         const { rowCount, rows } = await client.query(
           `INSERT INTO maintenance_tickets
              (company_id, machine_id, schedule_id, title, description,
@@ -129,7 +142,6 @@ exports.evaluateCompany = async (companyId, { createdBy = null, scheduleId = nul
               SELECT 1 FROM maintenance_tickets mt
                WHERE mt.schedule_id = $3
                  AND mt.due_date    = $8
-                 AND mt.status      = ANY($11)
             ) RETURNING id, status`,
           [
             companyId,
@@ -141,13 +153,20 @@ exports.evaluateCompany = async (companyId, { createdBy = null, scheduleId = nul
             schedule.assigned_user_id ? 'ASSIGNED' : 'OPEN',
             dueAt,
             schedule.assigned_user_id,
-            createdBy,
-            LIVE_STATUSES
+            createdBy
           ]
         );
         created += rowCount;
         raised.push(...rows);
 
+        if (dueAt > new Date()) {
+          // a future occurrence: stop at it unless it is already done
+          const { rows: [occurrence] } = await client.query(
+            `SELECT bool_or(status = ANY($3)) AS live FROM maintenance_tickets WHERE schedule_id = $1 AND due_date = $2`,
+            [schedule.id, dueAt, LIVE_STATUSES]
+          );
+          if (occurrence?.live !== false) break;
+        }
         dueAt = await addStep(client, dueAt, step);
         steps += 1;
       }
@@ -255,3 +274,4 @@ exports.evaluateAll = async () => {
 exports.FREQUENCY_STEP = FREQUENCY_STEP;
 exports.LIVE_STATUSES = LIVE_STATUSES;
 exports.MAX_CATCHUP_PER_PASS = MAX_CATCHUP_PER_PASS;
+exports.priorityFor = priorityFor;

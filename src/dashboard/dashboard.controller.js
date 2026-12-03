@@ -478,17 +478,21 @@ exports.savePeriodicSchedule = async (req, res) => {
       company_id: req.user.company_id,
       user_id:    req.user.id
     });
-    /* An occurrence already due (the first due date today, or past) is raised
-       now, not at the next 15-minute tick: "Create Ticket" left no ticket in
-       any list until then (27 Nov 2026). This schedule only; the plan is
-       saved either way — if raising fails, the tick raises it. */
+    /* The schedule's next ticket is raised now, not at the next 15-minute
+       tick: "Create Ticket" left no ticket in any list until then (27 Nov,
+       3 Dec 2026). These schedules only; the plan is saved either way — if
+       raising fails, the tick raises it. Several machines: one schedule each
+       (machine_ids), and the answer lists them. */
+    const saved = Array.isArray(data) ? data : [data];
     let raised = 0;
-    try {
-      raised = (await periodicEngine.evaluateCompany(req.user.company_id, { createdBy: req.user.id, scheduleId: data.id })).created;
-    } catch (err) {
-      console.error('Periodic engine after saving a schedule:', err.message);
+    for (const schedule of saved) {
+      try {
+        raised += (await periodicEngine.evaluateCompany(req.user.company_id, { createdBy: req.user.id, scheduleId: schedule.id })).created;
+      } catch (err) {
+        console.error('Periodic engine after saving a schedule:', err.message);
+      }
     }
-    return res.json({ status: 'success', data: { ...data, raised } });
+    return res.json({ status: 'success', data: Array.isArray(data) ? { schedules: data, count: data.length, raised } : { ...data, raised } });
   } catch (err) {
     return sendError(err, req, res, { status: 'error' });
   }

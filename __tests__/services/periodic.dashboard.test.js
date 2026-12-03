@@ -180,11 +180,54 @@ describe('schedules', () => {
   test('creates a schedule after checking the machine belongs to the company', async () => {
     mockDb.queueResponse({ rows: [{ '?column?': 1 }], rowCount: 1 }, { rows: [{ id: 1 }] });
 
-    await svc.upsertSchedule(base);
+    const saved = await svc.upsertSchedule(base);
 
     // without the ownership check a schedule could be hung off another
     // tenant's machine
-    expect(mockDb.calls()[0].text).toMatch(/FROM machines WHERE id = \$1 AND company_id = \$2/);
+    expect(mockDb.calls()[0].text).toMatch(/FROM machines WHERE id = ANY\(\$1::int\[\]\) AND company_id = \$2/);
+    expect(mockDb.calls()[0].params).toEqual([[5], company_id]);
+    expect(saved).toEqual({ id: 1 });                       // one machine: the schedule, as before
+  });
+
+  /* 3 Dec 2026, the user: "in maintenance also I need to select multiple machines". */
+  test('several machines: one schedule each, in one statement, every machine checked as the company’s', async () => {
+    mockDb.queueResponse({ rows: [{}, {}, {}], rowCount: 3 }, { rows: [{ id: 1 }, { id: 2 }, { id: 3 }] });
+    const saved = await svc.upsertSchedule({ ...base, machine_id: undefined, machine_ids: [5, 7, 5, 9] });
+    expect(saved).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
+    expect(mockDb.calls()[0].params).toEqual([[5, 7, 9], company_id]);
+    const insert = mockDb.calls()[1];
+    expect(insert.text).toMatch(/FROM unnest\(\$2::int\[\]\) WITH ORDINALITY AS m\(id, n\)/);
+    expect(insert.params[1]).toEqual([5, 7, 9]);
+  });
+
+  test('several machines, one not the company’s: nothing is saved', async () => {
+    mockDb.queueResponse({ rows: [{}], rowCount: 1 });
+    await expect(svc.upsertSchedule({ ...base, machine_ids: [5, 77] })).rejects.toMatchObject({ status: 404 });
+    expect(mockDb.calls().some(c => /INSERT INTO maintenance_schedules/.test(c.text))).toBe(false);
+  });
+
+  test.each([[[]], [['x']], [[0]]])('machine_ids %p is refused before the database', async machine_ids => {
+    await expect(svc.upsertSchedule({ ...base, machine_ids })).rejects.toMatchObject({ status: 400 });
+    expect(mockDb.calls()).toEqual([]);
+  });
+
+  test('editing moves its next ticket, not started yet, with it; stopping removes that ticket', async () => {
+    mockDb.queueResponse({ rows: [], rowCount: 1 }, { rows: [{ id: 1, next_due_at: '2026-09-15T02:00:00Z' }] });   // machine; BEGIN eats one
+    mockDb.queueResponse({ rows: [{ next_due_at: '2026-09-15T02:00:00Z' }] },
+      { rows: [{ id: 1, company_id, machine_id: 5, title: 'Grease the ways', description: null, frequency: 'WEEKLY',
+                 next_due_at: '2026-09-22T02:00:00Z', assigned_user_id: null }], rowCount: 1 });
+    await svc.upsertSchedule({ ...base, id: 1, next_due_at: '2026-09-22T02:00:00Z' });
+    const move = mockDb.calls().find(c => /UPDATE maintenance_tickets/.test(c.text));
+    expect(move.text).toMatch(/due_date = \$9 AND due_date > NOW\(\)\s+AND status IN \('OPEN', 'ASSIGNED'\)/);
+    expect(move.params.at(-1)).toBe('2026-09-15T02:00:00Z');                // the old date
+
+    resetDb();
+    mockDb.queueResponse({ rows: [], rowCount: 0 }, { rows: [], rowCount: 1 });   // BEGIN, the schedule stopped
+    await svc.deleteSchedule({ id: 1, company_id });
+    const drop = mockDb.calls().find(c => /DELETE FROM maintenance_tickets/.test(c.text));
+    // only a future ticket nobody has started: one being worked, done or due is real work
+    expect(drop.text).toMatch(/due_date > NOW\(\) AND status IN \('OPEN', 'ASSIGNED'\)/);
+    expect(drop.params).toEqual([1, company_id]);
   });
 
   test('rejects a machine from another company', async () => {
@@ -217,14 +260,15 @@ describe('schedules', () => {
   });
 
   test('deleting deactivates rather than removing', async () => {
-    mockDb.queueResponse({ rows: [], rowCount: 1 });
+    mockDb.queueResponse({ rows: [], rowCount: 0 }, { rows: [], rowCount: 1 });   // BEGIN, the UPDATE
 
     await svc.deleteSchedule({ id: 1, company_id });
 
     // tickets it produced reference it, and compliance history is read
     // through that join — a hard delete would rewrite last quarter
-    expect(mockDb.calls()[0].text).toMatch(/SET is_active = FALSE/);
-    expect(mockDb.calls()[0].text).not.toMatch(/DELETE/i);
+    expect(mockDb.calls()[1].text).toMatch(/SET is_active = FALSE/);
+    expect(mockDb.calls().some(c => /DELETE FROM maintenance_schedules/i.test(c.text))).toBe(false);
+    expect(mockDb.calls().at(-1).text).toBe('COMMIT');
   });
 
   test('deleting something that is not yours is a 404', async () => {
@@ -412,8 +456,8 @@ describe('Upcoming Maintenance', () => {
     expect(upcoming.text).toMatch(/FROM maintenance_schedules s/);
     expect(upcoming.text).toMatch(/s\.is_active = TRUE/);
     expect(upcoming.text).toMatch(/s\.next_due_at < NOW\(\) \+ INTERVAL '32 days'/);
-    // an occurrence already raised and open is listed once, as its ticket
-    expect(upcoming.text).toMatch(/NOT EXISTS \(SELECT 1 FROM maintenance_tickets mt\s+WHERE mt\.schedule_id = s\.id AND mt\.due_date = s\.next_due_at AND mt\.status = ANY\(\$3\)\)/);
+    // an occurrence already raised is listed once, as its ticket — and one already done is not upcoming
+    expect(upcoming.text).toMatch(/NOT EXISTS \(SELECT 1 FROM maintenance_tickets mt\s+WHERE mt\.schedule_id = s\.id AND mt\.due_date = s\.next_due_at\)/);
     expect(upcoming.params).toEqual([company_id, null, ['OPEN', 'ASSIGNED', 'IN_PROGRESS'], 50]);
   });
 });
