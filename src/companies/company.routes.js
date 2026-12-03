@@ -6,6 +6,11 @@ const checkQuota = require('../middleware/quota.middleware');
 const validate   = require('../middleware/validate.middleware');
 const audited = require('../middleware/audit.middleware');
 
+const role       = require('../middleware/role.middleware');
+
+/* The company's own picture: its company admin sets it (3 Dec 2026). */
+router.put('/me/picture',             auth, audited('company'), role(['COMPANY_ADMIN', 'ADMIN']), ctrl.setOwnPicture);
+
 // All company management is SNT_SUPER only (except GET own company)
 router.post('/',                      auth, audited('company'), isSNT,  ctrl.create);
 router.get('/',                       auth, isSNT,  ctrl.list);

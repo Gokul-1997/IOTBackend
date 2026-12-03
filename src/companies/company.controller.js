@@ -102,6 +102,13 @@ exports.remove = async (req, res, next) => {
   } catch (e) { next(e); }
 };
 
+/* The company admin sets the company's picture (3 Dec 2026). */
+exports.setOwnPicture = async (req, res, next) => {
+  try {
+    res.json({ success: true, data: await svc.setOwnPicture(req.user, req.body?.logo_url) });
+  } catch (e) { next(e); }
+};
+
 exports.permanentDelete = async (req, res, next) => {
   try {
     await svc.permanentDelete(req.params.id);

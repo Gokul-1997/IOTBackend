@@ -3,9 +3,14 @@ const MAX_BYTES = 5 * 1024 * 1024;
 const ALLOWED_MIME = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const FILE_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:jpg|png|webp)$/;
 const URL_PATTERN = /^\/api\/files\/companies\/([1-9]\d*)\/images\/machines\/([0-9a-f-]+\.(?:jpg|png|webp))$/;
+/* The pictures a company keeps, each in its own folder: machine photos, operator
+   photos (3 Dec 2026) and the company's own picture (3 Dec 2026). The folder
+   name is in the URL; the purpose is what media_assets records. */
+const KINDS = { machines: 'machine-images', operators: 'operator-photos', company: 'company-logos' };
+const KIND_URL_PATTERN = /^\/api\/files\/companies\/([1-9]\d*)\/images\/(machines|operators|company)\/([0-9a-f-]+\.(?:jpg|png|webp))$/;
 
-function directory(company) { return `company-${company}/images/machines`; }
-function fileUrl(company, filename) { return `/api/files/companies/${company}/images/machines/${filename}`; }
+function directory(company, kind = 'machines') { return `company-${company}/images/${kind}`; }
+function fileUrl(company, filename, kind = 'machines') { return `/api/files/companies/${company}/images/${kind}/${filename}`; }
 function typeOf(buffer) {
   if (!Buffer.isBuffer(buffer)) return null;
   if (buffer.length >= 45 && buffer.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))
@@ -22,4 +27,4 @@ function typeOf(buffer) {
   return null;
 }
 
-module.exports = { MAX_BYTES, ALLOWED_MIME, FILE_PATTERN, URL_PATTERN, directory, fileUrl, typeOf };
+module.exports = { MAX_BYTES, ALLOWED_MIME, FILE_PATTERN, URL_PATTERN, KINDS, KIND_URL_PATTERN, directory, fileUrl, typeOf };

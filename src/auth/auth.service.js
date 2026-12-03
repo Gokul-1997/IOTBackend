@@ -55,7 +55,7 @@ exports.login = async ({ email, password }, req) => {
   const userRes = await db.query(
     `SELECT u.id, u.email, u.username, u.password_hash, u.plant_id, u.company_id, u.user_type,
             u.is_active, u.auth_revision, u.failed_login_attempts, u.lock_until,
-            c.company_name, COALESCE(c.is_active, true) AS company_active
+            c.company_name, c.logo_url AS company_logo_url, COALESCE(c.is_active, true) AS company_active
      FROM users u
      LEFT JOIN companies c ON c.id = u.company_id
      WHERE u.email = $1`,
@@ -216,6 +216,8 @@ exports.login = async ({ email, password }, req) => {
         email:        user.email,
         username:     user.username,
         company_name: user.company_name || null,
+        // the company's picture, in every page's header (3 Dec 2026)
+        company_logo_url: user.company_logo_url || null,
         plant_id:     user.plant_id,
         company_id:   user.company_id,
         user_type:    user.user_type,
@@ -282,7 +284,8 @@ exports.refresh = async (refreshToken, req) => {
 
   // reload company + plan on refresh
   const sessionUser = await db.query(
-    `SELECT company_id, user_type FROM users WHERE id = $1`, [s.user_id]
+    `SELECT u.company_id, u.user_type, c.logo_url AS company_logo_url
+       FROM users u LEFT JOIN companies c ON c.id = u.company_id WHERE u.id = $1`, [s.user_id]
   );
   const su = sessionUser.rows[0] || {};
   const is_snt_super_refresh = roles.includes('SNT_SUPER');
@@ -319,8 +322,10 @@ exports.refresh = async (refreshToken, req) => {
     permissions
   });
 
+  // the company's picture comes along, so a new one reaches everyone signed in within a refresh
   return { accessToken, roles, permissions, company_permissions,
     company_id: su.company_id, plant_id: s.plant_id, user_type: su.user_type,
+    company_logo_url: su.company_logo_url ?? null,
     is_snt_super: is_snt_super_refresh, auth_revision: revisionOf(s.auth_revision) };
 };
 
@@ -437,7 +442,7 @@ exports.getMyProfile = async (userId) => {
   const { rows } = await db.query(
     `SELECT u.id, u.username, u.email, u.mobile, u.user_type, u.company_id,
             u.plant_id, u.last_login_at, u.created_at,
-            c.company_name, p.plant_name
+            c.company_name, c.logo_url AS company_logo_url, p.plant_name
        FROM users u
        LEFT JOIN companies c ON c.id = u.company_id
        LEFT JOIN plants    p ON p.id = u.plant_id

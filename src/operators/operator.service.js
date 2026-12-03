@@ -2,6 +2,13 @@ const db = require('../db');
 const { ownedOrThrow } = require('../lib/tenant');
 const { tableQuery, listValues, BLANK } = require('../lib/table-query');
 const { machineOrder } = require('../lib/machine-order');
+const media = require('../files/media.service');
+
+/* The operator's photo (3 Dec 2026, the user: "operator photo needs to be in
+   the software"): uploaded first (POST /api/upload/operators), its reference
+   saved here — this company's own operator photo, or none. */
+const photoOf = (company_id, value, existingUrl) =>
+  media.validatePictureReference({ user: { company_id }, imageUrl: value, kind: 'operators', existingUrl });
 const { validateCreate, normalizeOptionalDetails } = require('../helpers/validators/operator.validator');
 
 exports.create = async (data, plant_id, company_id) => {
@@ -9,6 +16,7 @@ exports.create = async (data, plant_id, company_id) => {
   data = normalizeOptionalDetails(data);
   // the shift and machines come from the request: they must be this company's
   await ownedOrThrow(company_id, { shift_id: data.shift_id, machine_ids: data.machine_ids });
+  const photo = await photoOf(company_id, data.photo_url);
 
   const client = await db.connect();
 
@@ -17,10 +25,10 @@ exports.create = async (data, plant_id, company_id) => {
 
     const { rows } = await client.query(
       `INSERT INTO operators
-       (plant_id, company_id, operator_code, operator_name, skill_level, phone_number, date_of_birth)
-       VALUES (NULL,$1,$2,$3,$4,$5,$6)
+       (plant_id, company_id, operator_code, operator_name, skill_level, photo_url, phone_number, date_of_birth)
+       VALUES (NULL,$1,$2,$3,$4,$5,$6,$7)
        RETURNING id`,
-      [company_id, data.operator_code, data.operator_name, data.skill_level, data.phone_number ?? null, data.date_of_birth ?? null]
+      [company_id, data.operator_code, data.operator_name, data.skill_level, photo, data.phone_number ?? null, data.date_of_birth ?? null]
     );
 
     const operatorId = rows[0].id;
@@ -151,6 +159,7 @@ exports.list = async (plant_id, query, company_id) => {
       o.operator_name,
       o.skill_level,
       o.is_active,
+      o.photo_url,
 
       s.shift_name,
       s.start_time,
@@ -198,6 +207,10 @@ exports.update = async (id, data, plant_id, company_id) => {
      changes after it were keyed on the operator id alone: another company's
      operator could be moved to other machines and shifts. */
   await ownedOrThrow(company_id, { operator_id: id, shift_id: data.shift_id, machine_ids: data.machine_ids });
+  if (data.photo_url !== undefined) {
+    const { rows: [current] } = await db.query('SELECT photo_url FROM operators WHERE id = $1 AND company_id = $2', [id, company_id]);
+    data = { ...data, photo_url: await photoOf(company_id, data.photo_url, current?.photo_url) };
+  }
 
   const client = await db.connect();
 
@@ -215,6 +228,7 @@ exports.update = async (id, data, plant_id, company_id) => {
       'skill_level',
       'phone_number',
       'date_of_birth',
+      'photo_url',
       'is_active'
     ];
 
@@ -303,7 +317,7 @@ exports.getById = async (id, plant_id, company_id) => {
 
   // Basic operator
   const operator = await db.query(
-    `SELECT id, operator_code, operator_name, skill_level, is_active,
+    `SELECT id, operator_code, operator_name, skill_level, is_active, photo_url,
             phone_number, date_of_birth::text AS date_of_birth
      FROM operators
      WHERE id = $1 AND company_id = $2`,

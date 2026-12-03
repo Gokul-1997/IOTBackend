@@ -578,6 +578,22 @@ exports.assignCompanyPermissions = async (company_id, permission_ids, granted_by
 };
 
 /**
+ * The company's own picture, set by its company admin (3 Dec 2026, the user:
+ * "profile picture of the customer company"): uploaded first
+ * (POST /api/upload/company), its reference saved here, or null to remove it.
+ * Shown in the header of every page for the company's people.
+ */
+exports.setOwnPicture = async (user, logoUrl) => {
+  const company_id = Number(user?.company_id);
+  const { rows: [company] } = await db.query('SELECT logo_url FROM companies WHERE id = $1', [company_id]);
+  if (!company) throw { status: 404, message: 'Company not found' };
+  const logo_url = await require('../files/media.service')
+    .validatePictureReference({ user, imageUrl: logoUrl, kind: 'company', existingUrl: company.logo_url });
+  await db.query('UPDATE companies SET logo_url = $1, updated_at = NOW() WHERE id = $2', [logo_url, company_id]);
+  return { logo_url };
+};
+
+/**
  * Delete (soft-deactivate) a company.
  */
 exports.remove = async (id) => {

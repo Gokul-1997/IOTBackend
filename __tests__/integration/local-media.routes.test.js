@@ -52,7 +52,7 @@ test('new upload creates an immutable company/permission-owned local image, igno
   expect(mockDb.calls()[0].params).toEqual([8, 4]);
   const insert = mockDb.calls()[1];
   expect(insert.text).toMatch(/INSERT INTO media_assets/);
-  expect(insert.params.slice(1)).toEqual([4, 8, `${media.directory(4)}/${parsed.filename}`, parsed.filename,
+  expect(insert.params.slice(1)).toEqual([4, 8, 'machine-images', `${media.directory(4)}/${parsed.filename}`, parsed.filename,
     'image/png', PNG.length, asset().sha256, 2]);
 });
 
@@ -211,6 +211,6 @@ test('ordinary edit preserves unchanged legacy URL without contacting external s
 test('new image reference uses the supplied transaction client', async () => {
   const client = { query: jest.fn(async () => response(asset())) };
   expect(await media.validateImageReference({ user: mockUser, imageUrl: url, plantId: 8, client })).toBe(url);
-  expect(client.query).toHaveBeenCalledWith(expect.stringContaining('FROM media_assets'), [4, filename]);
+  expect(client.query).toHaveBeenCalledWith(expect.stringContaining('FROM media_assets'), [4, filename, 'machine-images']);
   expect(mockDb.calls()).toHaveLength(0);
 });

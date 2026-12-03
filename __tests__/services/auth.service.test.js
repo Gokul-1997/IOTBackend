@@ -96,7 +96,8 @@ describe('auth.service.login', () => {
         rows: [{
           id: 1, email: 'x@y.com', username: 'x',
           password_hash: 'h', plant_id: 1, company_id: 4, user_type: 'ADMIN',
-          is_active: true, failed_login_attempts: 0, lock_until: null
+          is_active: true, failed_login_attempts: 0, lock_until: null,
+          company_logo_url: '/api/files/companies/4/images/company/6b1f8f2e-2b1c-4c1e-9a7a-3f0b9d2c1e44.png'
         }],
         rowCount: 1
       },
@@ -122,6 +123,9 @@ describe('auth.service.login', () => {
     expect(out.user.roles).toEqual(['ADMIN']);
     expect(out.user.permissions).toEqual(['dashboard.view']);
     expect(out.user.plan).toMatchObject({ plan_code: 'PRO', tier: 2 });
+    // the company's picture, for the header (3 Dec 2026)
+    expect(out.user.company_logo_url).toBe('/api/files/companies/4/images/company/6b1f8f2e-2b1c-4c1e-9a7a-3f0b9d2c1e44.png');
+    expect(mockDb.calls()[0].text).toMatch(/c\.logo_url AS company_logo_url/);
   });
 });
 
