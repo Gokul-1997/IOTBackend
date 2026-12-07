@@ -2,6 +2,7 @@ const db = require('../db');
 const { plantSql, sharedEntityPlantSql } = require('../lib/read-scope');
 const { shiftDateWindow } = require('../dashboard/production-window');
 const energyStore = require('../dashboard/energy-store');
+const { shiftLabelSql } = require('../lib/shift-label');
 
 /* ─── helpers ─── */
 
@@ -33,7 +34,8 @@ exports.getMachines = async (company_id) => {
 
 exports.getShifts = async (company_id) => {
   const { rows } = await db.query(
-    `SELECT id, shift_code AS name
+    // the shift's name in the filter, as every screen shows it (7 Dec 2026)
+    `SELECT id, ${shiftLabelSql('shifts')} AS name
      FROM shifts
      WHERE company_id = $1 AND is_active = TRUE${sharedEntityPlantSql('shifts')}
      ORDER BY start_time`,
@@ -83,7 +85,7 @@ exports.productionData = async (company_id, date_from, date_to, machine_id, shif
       ${canonicalEnergy ? 'p.machine_id, p.shift_id, p.hour_start,' : ''}
       m.machine_serial_no                                                        AS machine,
       COALESCE(op.operator_name, '--')                                           AS operator,
-      COALESCE(s.shift_code, '--')                                               AS shift,
+      COALESCE(${shiftLabelSql('s')}, '--')                                      AS shift,
       TO_CHAR(p.hour_start AT TIME ZONE 'Asia/Kolkata', 'DD-Mon HH24:MI')       AS hour,
       p.run_seconds,
       p.idle_seconds,
@@ -234,7 +236,7 @@ exports.shiftOeeData = async (company_id, date_from, date_to, machine_id, shift_
     SELECT
       m.machine_serial_no                        AS machine,
       COALESCE(op.operator_name, '--')           AS operator,
-      s.shift_code                               AS shift,
+      ${shiftLabelSql('s')}                      AS shift,
       TO_CHAR(o.shift_date, 'DD-Mon-YYYY')       AS date,
       ROUND(o.availability::numeric, 2)          AS availability,
       ROUND(o.performance::numeric,  2)          AS performance,

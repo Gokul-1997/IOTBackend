@@ -95,9 +95,9 @@ describe('machineTimeline', () => {
   const NOW = T('11:00');
   const shiftRow = { id: 5, shift_code: 'Shift 1', shift_name: 'Morning', start_time: '08:00:00', end_time: '20:00:00', break_minutes: 60 };
 
-  function given({ machine = [{ id: 25 }], shift = [shiftRow], changes = [], last = null, breaks = [] } = {}) {
+  function given({ machine = [{ id: 25 }], shift = [shiftRow], changes = [], last = null, breaks = [], reasons = [] } = {}) {
     mockDb.queueResponse({ rows: machine }, { rows: shift },
-      { rows: changes }, { rows: [{ last }] }, breaks instanceof Error ? breaks : { rows: breaks });
+      { rows: changes }, { rows: [{ last }] }, breaks instanceof Error ? breaks : { rows: breaks }, { rows: reasons });
   }
 
   test('another company\'s machine is not found, and nothing else is read', async () => {
@@ -157,5 +157,123 @@ describe('machineTimeline', () => {
     expect(d.breaks_configured).toBe(false);
     expect(d.breaks).toEqual([]);
     expect(d.segments).toEqual([{ state: 'OFF', from: T('08:00'), to: NOW }]);
+  });
+});
+
+/*
+ * The reasons booked this shift (7 Dec 2026). A reason entered on the
+ * controller — or by a person on the Downtime page — used to reach the
+ * banner and the Downtime page but never this bar.
+ */
+describe('downtime reasons on the timeline', () => {
+  const NOW = T('11:00');
+  const shiftRow = { id: 5, shift_code: 'Shift 1', shift_name: 'Morning', start_time: '08:00:00', end_time: '20:00:00', break_minutes: 60 };
+  const ev = (from, to, extra = {}) => ({ from_ms: String(from), to_ms: to === null ? null : String(to), code: null, name: null, category: null, source: null, entered_by: null, ...extra });
+  const quality = { code: '31', name: 'Quality check', category: 'QUALITY', source: 'controller' };
+
+  function given({ shift = [shiftRow], changes = [], breaks = [], reasons = [] } = {}) {
+    mockDb.queueResponse({ rows: [{ id: 25 }] }, { rows: shift },
+      { rows: changes }, { rows: [{ last: String(NOW - 5 * S) }] }, { rows: breaks }, { rows: reasons });
+  }
+
+  test('each stop is placed on the shift: clipped to it, repeats joined, an open one running to now', async () => {
+    given({
+      changes: [{ t: String(T('08:00')), st: 'IDLE', prev_t: null }],
+      reasons: [
+        ev(T('07:30'), T('08:10'), { code: 'SET', name: ' Setup ', category: 'CHANGEOVER', entered_by: 'ravi' }),
+        ev(T('09:00'), T('09:20'), quality),
+        ev(T('09:20') + 30 * S, T('09:40'), quality),           // the machine booked it again 30 s later
+        ev(T('10:30'), null, { code: 'TC', name: 'Tool change', category: 'PLANNED', source: 'manual', entered_by: 'anu' })
+      ]
+    });
+    const d = await tl.machineTimeline(25, 4, NOW);
+    expect(d.reasons).toEqual([
+      { from: T('08:00'), to: T('08:10'), open: false, code: 'SET', name: 'Setup', category: 'CHANGEOVER', source: 'manual', by: 'ravi' },
+      { from: T('09:00'), to: T('09:40'), open: false, code: '31', name: 'Quality check', category: 'QUALITY', source: 'controller', by: null },
+      { from: T('10:30'), to: NOW, open: true, code: 'TC', name: 'Tool change', category: 'PLANNED', source: 'manual', by: 'anu' }
+    ]);
+  });
+
+  test('reads only this company\'s events for this machine that touch the shift so far', async () => {
+    given();
+    await tl.machineTimeline(25, 4, NOW);
+    const q = mockDb.calls().find(c => /FROM downtime_events/.test(c.text));
+    expect(q.params).toEqual([4, 25, new Date(T('08:00')), new Date(NOW)]);
+    expect(q.text).toMatch(/e\.company_id = \$1 AND e\.machine_id = \$2/);
+    expect(q.text).toMatch(/e\.started_at < \$4 AND \(e\.ended_at IS NULL OR e\.ended_at > \$3\)/);
+    expect(q.text).toContain("to_jsonb(e)->>'source'");      // a database without migration 068 still answers
+    expect(mockDb.calls().every(c => !/INSERT|UPDATE|DELETE/.test(c.text))).toBe(true);
+  });
+
+  test('time per reason, longest first, and the idle time nobody explained', async () => {
+    given({
+      changes: [
+        { t: String(T('08:00')), st: 'IDLE', prev_t: null },
+        { t: String(T('10:00')), st: 'RUNNING', prev_t: String(T('10:00') - 5 * S) },
+        { t: String(T('10:30')), st: 'IDLE', prev_t: String(T('10:30') - 5 * S) }
+      ],
+      breaks: [{ break_name: 'Tea Break', start_time: '10:45', end_time: '11:15' }],
+      reasons: [
+        ev(T('08:00'), T('08:10'), { code: 'SET', name: 'Setup', category: 'CHANGEOVER' }),
+        ev(T('09:00'), T('09:40'), quality),
+        ev(T('10:30'), null, { code: 'TC', name: 'Tool change', category: 'PLANNED' })
+      ]
+    });
+    const d = await tl.machineTimeline(25, 4, NOW);
+    expect(d.totals.reasons).toEqual([
+      { code: '31', name: 'Quality check', category: 'QUALITY', ms: 40 * MIN, count: 1 },
+      { code: 'TC', name: 'Tool change', category: 'PLANNED', ms: 30 * MIN, count: 1 },
+      { code: 'SET', name: 'Setup', category: 'CHANGEOVER', ms: 10 * MIN, count: 1 }
+    ]);
+    // idle 08:00–10:00 less Setup and Quality check = 70 min; 10:30–11:00 is the
+    // tool change (and partly the tea break, counted once)
+    expect(d.totals.idle_without_reason).toBe(70 * MIN);
+    expect(d.totals.IDLE).toBe(150 * MIN);
+  });
+
+  test('a stop logged without a reason is shown, but explains nothing', async () => {
+    given({ changes: [{ t: String(T('08:00')), st: 'IDLE', prev_t: null }], reasons: [ev(T('08:00'), T('08:30'))] });
+    const d = await tl.machineTimeline(25, 4, NOW);
+    expect(d.reasons).toEqual([{ from: T('08:00'), to: T('08:30'), open: false, code: null, name: null, category: null, source: 'manual', by: null }]);
+    expect(d.totals.reasons).toEqual([]);
+    expect(d.totals.idle_without_reason).toBe(3 * 60 * MIN);
+  });
+
+  test('an event wholly outside the shift so far is dropped', async () => {
+    given({ reasons: [ev(T('07:00'), T('08:00'), quality)] });
+    expect((await tl.machineTimeline(25, 4, NOW)).reasons).toEqual([]);
+  });
+
+  test('the shift is named as people know it, the code only when no name was entered', async () => {
+    given();
+    expect((await tl.machineTimeline(25, 4, NOW)).shift).toMatchObject({ code: 'Shift 1', name: 'Morning' });
+    given({ shift: [{ ...shiftRow, shift_name: '   ' }] });
+    expect((await tl.machineTimeline(25, 4, NOW)).shift).toMatchObject({ code: 'Shift 1', name: 'Shift 1' });
+    given({ shift: [{ ...shiftRow, shift_name: null }] });
+    expect((await tl.machineTimeline(25, 4, NOW)).shift.name).toBe('Shift 1');
+  });
+});
+
+describe('joining repeated bookings', () => {
+  const { joinRepeats } = tl._internal;
+  const r = (from, to, extra = {}) => ({ from, to, open: false, code: '31', name: 'Quality check', category: 'QUALITY', source: 'controller', by: null, ...extra });
+
+  test('the same reason resumed within a minute is one stop; after a longer gap it is two', () => {
+    const t0 = T('09:00');
+    expect(joinRepeats([r(t0, t0 + 10 * MIN), r(t0 + 10 * MIN + 60 * S, t0 + 20 * MIN)]))
+      .toEqual([r(t0, t0 + 20 * MIN)]);
+    expect(joinRepeats([r(t0, t0 + 10 * MIN), r(t0 + 10 * MIN + 61 * S, t0 + 20 * MIN)])).toHaveLength(2);
+  });
+
+  test('another reason, or the same one entered by a person, stays apart', () => {
+    const t0 = T('09:00');
+    expect(joinRepeats([r(t0, t0 + MIN), r(t0 + MIN, t0 + 2 * MIN, { code: '7', name: 'Tool change' })])).toHaveLength(2);
+    expect(joinRepeats([r(t0, t0 + MIN), r(t0 + MIN, t0 + 2 * MIN, { source: 'manual' })])).toHaveLength(2);
+  });
+
+  test('an overlapping booking inside a longer one leaves it as it was, still open', () => {
+    const t0 = T('09:00');
+    expect(joinRepeats([r(t0, t0 + 30 * MIN, { open: true }), r(t0 + 5 * MIN, t0 + 10 * MIN)]))
+      .toEqual([r(t0, t0 + 30 * MIN, { open: true })]);
   });
 });

@@ -4,6 +4,7 @@ const { fleetPage } = require('./fleet-page');
 const { machineOrder } = require('../lib/machine-order');
 const energyStore = require('./energy-store');
 const { getLegacyMachineEnergy } = require('./legacy-machine-energy');
+const { shiftLabel } = require('../lib/shift-label');
 
 /** Return a Date whose .getFullYear/.getHours/… reflect IST, regardless of server TZ */
 function nowIST() {
@@ -43,6 +44,20 @@ function controllerDowntimeValue(value) {
   return Number.isFinite(number) ? number : null;
 }
 
+/** One downtime event as the machine page shows it beside "Idle". */
+function lastDowntimeOf(row) {
+  const text = v => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  const when = v => (v == null ? null : new Date(v).toISOString());
+  const name = text(row.name);
+  return {
+    reason: name ? { code: text(row.code), name, category: text(row.category) } : null,
+    started_at: when(row.started_at),
+    ended_at: when(row.ended_at),
+    source: row.source === 'controller' ? 'controller' : 'manual',
+    entered_by: text(row.entered_by)
+  };
+}
+
 exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
 
   const realNow     = new Date();                      // real epoch for comparisons
@@ -52,7 +67,7 @@ exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
   /* ================= SHIFT ================= */
 
   const { rows: shiftRows } = await db.query(`
-    SELECT id,shift_code,start_time,end_time,break_minutes
+    SELECT id,shift_code,shift_name,start_time,end_time,break_minutes
     FROM shifts
     WHERE company_id=$1${sharedEntityPlantSql('shifts', plant_id, company_id)}
       AND (
@@ -131,6 +146,7 @@ exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
     return {
       shift: {
         shift_code: shift.shift_code,
+        shift_name: shiftLabel(shift),     // what every screen shows (7 Dec 2026)
         shiftElapsedMinutes,
         plannedMinutes
       },
@@ -428,6 +444,7 @@ exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
   return {
     shift: {
       shift_code: shift.shift_code,
+      shift_name: shiftLabel(shift),       // what every screen shows (7 Dec 2026)
       shiftElapsedMinutes,
       plannedMinutes
     },
@@ -456,7 +473,7 @@ exports.machineDetail = async (plantId, machineId, companyId) => {
     /* ================= CURRENT SHIFT ================= */
  
     const { rows: shiftRows } = await db.query(`
-      SELECT id, shift_code, start_time, end_time
+      SELECT id, shift_code, shift_name, start_time, end_time
       FROM shifts
       WHERE company_id = $1${sharedEntityPlantSql('shifts', plantId, companyId)}
       AND is_active = true
@@ -717,6 +734,26 @@ exports.machineDetail = async (plantId, machineId, companyId) => {
        LIMIT 5
     `, [machineId, companyId]);
 
+    /* The last downtime reason booked on this machine this shift (the last
+       12 hours when no shift runs) — the page names it beside "Idle", so a
+       stopped machine says why (7 Dec 2026). Entered by a person, or reported
+       by the machine with a reason code (source 'controller', migration 068,
+       read through to_jsonb so a database without 068 answers null). A stop
+       logged without a reason says nothing, so it is passed over. */
+    const { rows: downtimeRows } = await db.query(`
+      SELECT e.started_at, e.ended_at, r.code, r.name, r.category,
+             to_jsonb(e)->>'source' AS source, u.username AS entered_by
+        FROM downtime_events e
+        JOIN downtime_reasons r ON r.id = e.downtime_reason_id
+        LEFT JOIN users u ON u.id = e.entered_by
+       WHERE e.company_id = $1 AND e.machine_id = $2
+         AND e.started_at <= NOW()
+         AND (e.ended_at IS NULL OR e.ended_at > $3)
+       ORDER BY e.started_at DESC, e.id DESC
+       LIMIT 1
+    `, [companyId, machineId, detailShiftStart || new Date(Date.now() - 12 * 3600 * 1000)]);
+    const lastDowntime = downtimeRows[0] ? lastDowntimeOf(downtimeRows[0]) : null;
+
     /* ================= ACCEPTED QTY ================= */
     /*
      * Use production_hourly.produced_qty as the source — same as dashboard.
@@ -818,7 +855,9 @@ exports.machineDetail = async (plantId, machineId, companyId) => {
 
       shift: {
         id:         shift?.id || null,
-        shift_code: shift?.shift_code || '--'
+        shift_code: shift?.shift_code || '--',
+        // the name people know the shift by — the page shows this, not the code (7 Dec 2026)
+        shift_name: shiftLabel(shift)
       },
 
       operator: {
@@ -881,8 +920,10 @@ exports.machineDetail = async (plantId, machineId, companyId) => {
         // adjusted (reset-offset included); falls back to producedQty when OFFLINE
         parts_count:     achievedBase,
         total_energy:    currentEnergy
-      }
- 
+      },
+
+      last_downtime: lastDowntime
+
     };
  
   } catch (err) {

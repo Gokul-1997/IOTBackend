@@ -9,6 +9,8 @@ const validate = require('../middleware/validate.middleware');
 router.get('/', auth, permit('shift.view'), ctrl.getShifts);
 router.post('/', auth, access('page:shifts:create'), validate({
   shift_code:    { required: true, maxLength: 20, label: 'Shift code' },
+  // every screen names a shift by its name now, so a new one needs one (7 Dec 2026)
+  shift_name:    { required: true, maxLength: 50, label: 'Shift name' },
   start_time:    { required: true, time: true,    label: 'Start time' },
   end_time:      { required: true, time: true,    label: 'End time' },
   break_minutes: { type: 'number', min: 0,        label: 'Break minutes' }

@@ -10,6 +10,7 @@
  */
 const db = require('../db');
 const { plantSql, sharedEntityPlantSql } = require('../lib/read-scope');
+const { shiftLabel } = require('../lib/shift-label');
 const { severityClass } = require('./severity');
 const { resolveWindow, parseMachineId } = require('./window');
 const oeeSvc = require('./oee.dashboard.service');
@@ -306,7 +307,7 @@ exports.getFactoryDashboard = async (req) => {
   const shifts = new Map();
   for (const r of shiftRes.rows) {
     const e = shifts.get(r.shift_id) || {
-      shift_id: r.shift_id, shift_code: r.shift_code, shift_name: r.shift_name,
+      shift_id: r.shift_id, shift_code: r.shift_code, shift_name: shiftLabel(r),   // the name on screen, never the code
       start_time: r.start_time, end_time: r.end_time, produced: 0, actual: 0,
       ...shiftWindows.get(r.shift_id)
     };
@@ -440,6 +441,7 @@ exports.getFactoryDashboard = async (req) => {
       date: win.day,
       shift_id: win.shift?.id || null,
       shift_code: win.shift?.shift_code || null,
+      shift_name: win.shift ? shiftLabel(win.shift) : null,
       machine_id: machineId
     },
     updated_at: asOf.toISOString(),

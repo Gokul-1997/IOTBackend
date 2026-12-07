@@ -183,3 +183,22 @@ describe('what two parts share', () => {
     expect(ran(/GROUP BY s\.shift_name/)).toBe(false);
   });
 });
+
+/* A shift is named on screen by its name, else its code (7 Dec 2026) — a
+   shift saved before names were required read "Unassigned" here, the label
+   for time that belongs to no shift at all. */
+describe('shift breakdowns', () => {
+  test.each([
+    ['Alarm Report', () => alarms.getAlarms({ company_id, ...range })],
+    ['Downtime Analysis', () => downtime.getDowntime({ company_id, ...range })],
+    ['Energy', () => energy.getEnergy({ company_id, ...range })]
+  ])('%s names a shift without a name by its code, never "Unassigned"', async (_, call) => {
+    await call();
+    const named = sql.filter(t => /AS shift_name/.test(t));
+    expect(named.length).toBeGreaterThan(0);
+    for (const t of named) {
+      expect(t).not.toMatch(/COALESCE\(s\.shift_name, 'Unassigned'\)/);
+      expect(t).toMatch(/COALESCE\(NULLIF\(BTRIM\(s\.shift_name\), ''\), (MAX\()?s\.shift_code\)?\), 'Unassigned'\)/);
+    }
+  });
+});

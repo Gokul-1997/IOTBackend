@@ -37,7 +37,7 @@ app.use(require('../../src/middleware/error.middleware'));
 
 const rows = list => ({ rows: list, rowCount: list.length });
 const record = (machine, extra = {}) => ({
-  shift_date: '2026-10-21', machine_id: 1, machine_serial_no: machine, shift_code: 'A', shift_name: 'Morning',
+  shift_date: '2026-10-21', machine_id: 1, machine_serial_no: machine, shift_code: 'A', shift_name: 'Morning', shift_label: 'Morning',
   operator_name: 'Suresh', oee: '74.10', availability: '100.00', performance: '74.10', quality: '100.00', ...extra
 });
 const until = async (check, ms = 2000) => {
@@ -89,7 +89,9 @@ describe('the page of records', () => {
   });
 
   test.each([
-    ['shift_code', 'ASC', 's.shift_code ASC NULLS LAST'],
+    // the Shift column shows the shift's name (7 Dec 2026), and sorts by it under either key
+    ['shift_code', 'ASC', "COALESCE(NULLIF(BTRIM(s.shift_name), ''), s.shift_code) ASC NULLS LAST"],
+    ['shift_label', 'DESC', "COALESCE(NULLIF(BTRIM(s.shift_name), ''), s.shift_code) DESC NULLS LAST"],
     ['oee', 'DESC', 'os.oee DESC NULLS LAST'],
     // the machine column reads its names' numbers as numbers (29 Oct 2026)
     ['machine_serial_no', 'ASC', machineOrder('m.machine_serial_no', 'ASC')],
@@ -139,7 +141,8 @@ describe('the file', () => {
     const sheet = wb.worksheets[0];
     expect(sheet.getRow(1).values.slice(1)).toEqual(
       ['Date', 'Machine', 'Shift', 'Operator', 'OEE (%)', 'Availability (%)', 'Performance (%)', 'Quality (%)']);
-    expect(sheet.getRow(2).values.slice(1)).toEqual(['21-Oct-2026', 'VMC-1', 'A', 'Suresh', 74.1, 100, 74.1, 100]);
+    // the shift by its name, never its code (7 Dec 2026)
+    expect(sheet.getRow(2).values.slice(1)).toEqual(['21-Oct-2026', 'VMC-1', 'Morning', 'Suresh', 74.1, 100, 74.1, 100]);
     expect(sheet.getCell('D3').value).toBe('--');
     expect(sheet.getCell('E3').value).toBeNull();                         // unknown is blank, not 0
   });
@@ -150,6 +153,15 @@ describe('the file', () => {
     expect(res.status).toBe(200);
     expect(res.headers['content-type']).toMatch(/text\/csv/);
     expect(res.text).toBe('Date,Machine,OEE (%)\r\n21-Oct-2026,VMC-1,74.1');
+  });
+
+  test('the Shift column is the shift\'s name, asked for by its new key or the old one', async () => {
+    for (const columns of ['shift_date,shift_label', 'shift_date,shift_code']) {
+      mockDb.queueResponse(rows([record('VMC-1')]));
+      const res = await request(app).get('/api/oee/export').query({ ...RANGE, format: 'csv', columns });
+      expect(res.status).toBe(200);
+      expect(res.text).toBe('Date,Shift\r\n21-Oct-2026,Morning');
+    }
   });
 
   test('no format is CSV, as the old button asked', async () => {

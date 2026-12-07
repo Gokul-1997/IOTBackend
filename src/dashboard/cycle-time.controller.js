@@ -7,9 +7,31 @@ function cycleTrend(rows) {
     const produced = Number(row.produced);
     const run = row.run_seconds == null ? NaN : Number(row.run_seconds);
     return { hour_start: row.hour_start, produced: Number.isFinite(produced) && produced >= 0 ? produced : 0,
+      // the hour's recorded running time, so a day's average is total run ÷ total parts, not a mean of hours
+      run_seconds: Number.isFinite(run) && run >= 0 ? Math.round(run) : null,
       cycle_seconds: Number.isFinite(produced) && produced > 0 && Number.isFinite(run) && run >= 0
         ? Math.round(run / produced * 10) / 10 : null };
   });
+}
+
+/**
+ * The standard cycle time of the job on the machine now — the same component
+ * cycle time OEE's performance is measured against (oee.dashboard factorCtes).
+ * Only for a window that includes now: an earlier day may have run another part.
+ */
+async function currentStandard(machineId, companyId, win) {
+  const now = Date.now();
+  if (!(Date.parse(win.from) <= now && now < Date.parse(win.to))) return null;
+  const { rows } = await db.query(`SELECT EXTRACT(EPOCH FROM c.cycle_time)::float AS seconds,
+      COALESCE(NULLIF(BTRIM(j.part_name), ''), c.part_name) AS part_name, c.part_number
+    FROM machine_current_job j
+    JOIN components c ON c.id = j.component_id AND c.company_id = $2
+    WHERE j.machine_id = $1 AND j.company_id = $2 AND j.is_active = TRUE
+    LIMIT 1`, [machineId, companyId]);
+  const seconds = Number(rows[0]?.seconds);
+  return Number.isFinite(seconds) && seconds > 0
+    ? { seconds: Math.round(seconds * 10) / 10, part_name: rows[0].part_name || null, part_number: rows[0].part_number || null }
+    : null;
 }
 
 async function getCycleTime(machineId, companyId, query = {}) {
@@ -29,10 +51,12 @@ async function getCycleTime(machineId, companyId, query = {}) {
     GROUP BY p.hour_start ORDER BY p.hour_start`,
   [companyId, win.from, win.to, id, ...(win.shift ? [win.shift.id] : [])]);
   return { machine: owned.rows[0], date: win.day, shift_id: win.shift?.id ?? null,
-    points: cycleTrend(result.rows), basis: 'Recorded running seconds divided by parts produced in each hour. Hours without parts have no cycle time.' };
+    points: cycleTrend(result.rows), standard: await currentStandard(id, companyId, win),
+    basis: 'Recorded running seconds divided by parts produced in each hour. Hours without parts have no cycle time.' };
 }
 
 exports.getCycleTime = getCycleTime;
+exports.currentStandard = currentStandard;
 exports.cycleTrend = cycleTrend;
 exports.read = async (req, res) => {
   try {

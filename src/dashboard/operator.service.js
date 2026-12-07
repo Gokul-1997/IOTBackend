@@ -81,7 +81,7 @@ async function assignments({ companyId, start, end, machineId, operatorId, searc
   const { rows } = await pool.query(
     `SELECT op.id AS operator_id, op.operator_code, op.operator_name, op.skill_level, op.photo_url,
             a.machine_id,
-            (SELECT string_agg(DISTINCT s.shift_name, ', ')
+            (SELECT string_agg(DISTINCT COALESCE(NULLIF(BTRIM(s.shift_name), ''), s.shift_code), ', ')
                FROM operator_shift_assignments osa
                JOIN shifts s ON s.id = osa.shift_id
               WHERE osa.operator_id = op.id AND osa.company_id = $1 AND osa.is_active = TRUE

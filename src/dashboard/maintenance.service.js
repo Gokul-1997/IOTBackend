@@ -22,6 +22,7 @@
  */
 const db = require('../db');
 const { plantSql } = require('../lib/read-scope');
+const { shiftLabel } = require('../lib/shift-label');
 const { severityClass } = require('./severity');
 const { resolveWindow, scope, parseMachineId } = require('./window');
 const oeeSvc = require('./oee.dashboard.service');
@@ -351,6 +352,7 @@ exports.getMaintenanceDashboard = async (req) => {
       date:       win.day,
       shift_id:   win.shift ? win.shift.id : null,
       shift_code: win.shift ? win.shift.shift_code : null,
+      shift_name: win.shift ? shiftLabel(win.shift) : null,
       machine_id: machineId
     },
     updated_at: new Date().toISOString(),

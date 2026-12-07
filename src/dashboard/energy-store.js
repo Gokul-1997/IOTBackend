@@ -315,7 +315,7 @@ async function byShift(opts, frozenEnergy = null) {
         SELECT p.shift_id,SUM(p.run_seconds)::bigint AS run_seconds,SUM(p.produced_qty)::bigint AS produced
         FROM production_hourly p JOIN selected m ON m.machine_id=p.machine_id LEFT JOIN shifts s ON s.id=p.shift_id AND s.company_id=$1
         WHERE p.company_id=$1 AND p.hour_start >= $2::timestamptz AND p.hour_start < $3::timestamptz GROUP BY p.shift_id)
-        SELECT sh.id AS shift_id,sh.shift_name,totals.run_seconds,totals.produced
+        SELECT sh.id AS shift_id,COALESCE(NULLIF(BTRIM(sh.shift_name),''),sh.shift_code) AS shift_name,totals.run_seconds,totals.produced
         FROM shifts sh LEFT JOIN totals ON totals.shift_id=sh.id
         WHERE sh.company_id=$1${sharedEntityPlantSql('sh')}
         UNION ALL SELECT NULL,'Unassigned',run_seconds,produced FROM totals WHERE shift_id IS NULL`, params);

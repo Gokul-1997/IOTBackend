@@ -18,6 +18,7 @@ const { plantSql } = require('../lib/read-scope');
 const { parsePart, when } = require('./parts');
 const { machineOrder } = require('../lib/machine-order');
 const { tableQuery } = require('../lib/table-query');
+const { shiftLabelSql, shiftLabelGroupedSql } = require('../lib/shift-label');
 
 /* The severities the screen groups by. Anything a controller sends that is
    not CRITICAL is reported as Normal rather than silently dropped — an
@@ -154,7 +155,7 @@ async function byMachine(filter) {
 
 async function byShift(filter) {
   const { rows } = await pool.query(
-    `SELECT COALESCE(s.shift_name, 'Unassigned') AS shift_name, a.shift_id,
+    `SELECT COALESCE(${shiftLabelGroupedSql('s')}, 'Unassigned') AS shift_name, a.shift_id,
             COUNT(*)::int                                                   AS total,
             COUNT(*) FILTER (WHERE UPPER(a.severity) = '${CRITICAL}')::int  AS critical
        FROM machine_alarms a
@@ -333,7 +334,7 @@ const HEAD = {
   filter: {
     severity: `CASE WHEN UPPER(a.severity) = 'CRITICAL' THEN 'CRITICAL' ELSE 'NORMAL' END`,
     status: `CASE WHEN a.ended_at IS NULL THEN 'open' ELSE 'closed' END`,
-    shift_name: `COALESCE(s.shift_name, 'Unassigned')`
+    shift_name: `COALESCE(${shiftLabelSql('s')}, 'Unassigned')`
   },
   search: { message: `COALESCE(a.message, '') || ' ' || COALESCE(a.alarm_type, '')`, alarm_code: 'a.alarm_code', machine_serial_no: 'm.machine_serial_no' }
 };
@@ -356,7 +357,7 @@ async function list(filter, { page = 1, limit = 20, sort, dir }) {
       `SELECT a.id, a.alarm_code, a.alarm_type, a.severity, a.message,
               a.started_at, a.ended_at, a.resolved_at, a.is_resolved,
               COALESCE(m.machine_serial_no, 'Unknown') AS machine_serial_no,
-              COALESCE(s.shift_name, 'Unassigned')           AS shift_name,
+              COALESCE(${shiftLabelSql('s')}, 'Unassigned') AS shift_name,
               (a.ended_at IS NULL)                     AS is_open,
               EXTRACT(EPOCH FROM (COALESCE(a.ended_at, NOW()) - a.started_at))::int
                                                        AS duration_seconds

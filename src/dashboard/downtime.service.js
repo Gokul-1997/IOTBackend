@@ -22,6 +22,7 @@
  */
 
 const pool = require('../db');
+const { shiftLabelSql, shiftLabelGroupedSql } = require('../lib/shift-label');
 const { plantSql } = require('../lib/read-scope');
 const { parsePart, when } = require('./parts');
 const { tableQuery } = require('../lib/table-query');
@@ -32,11 +33,11 @@ const { machineOrder } = require('../lib/machine-order');
 const HEAD = {
   sort: {
     started: 'e.started_at', ended: 'e.ended_at', duration: 'EXTRACT(EPOCH FROM (COALESCE(e.ended_at, NOW()) - e.started_at))',
-    machine: dir => machineOrder('m.machine_serial_no', dir), shift: 's.shift_name', reason: 'r.name', category: 'r.category',
+    machine: dir => machineOrder('m.machine_serial_no', dir), shift: shiftLabelSql('s'), reason: 'r.name', category: 'r.category',
     operator: 'o.operator_name', status: '(e.ended_at IS NULL)'
   },
   filter: {
-    shift: `COALESCE(s.shift_name, 'Unassigned')`, reason: `COALESCE(r.name, 'Unspecified')`, category: `COALESCE(r.category, 'UNKNOWN')`,
+    shift: `COALESCE(${shiftLabelSql('s')}, 'Unassigned')`, reason: `COALESCE(r.name, 'Unspecified')`, category: `COALESCE(r.category, 'UNKNOWN')`,
     operator: 'o.operator_name', status: `CASE WHEN e.ended_at IS NULL THEN 'open' ELSE 'closed' END`
   }
 };
@@ -257,7 +258,7 @@ async function byCategory(filter) {
 
 async function byShift(filter) {
   const { rows } = await pool.query(
-    `SELECT COALESCE(s.shift_name, 'Unassigned') AS shift_name, e.shift_id,
+    `SELECT COALESCE(${shiftLabelGroupedSql('s')}, 'Unassigned') AS shift_name, e.shift_id,
             COUNT(*)::int                        AS events,
             COALESCE(SUM(${CLAMPED}), 0)::bigint AS seconds
        FROM downtime_events e
@@ -322,7 +323,7 @@ async function list(base, q = {}) {
               COALESCE(r.name, 'Unspecified')      AS reason,
               COALESCE(r.category, 'UNKNOWN')      AS category,
               COALESCE(m.machine_serial_no, '--')  AS machine_serial_no,
-              COALESCE(s.shift_name, 'Unassigned') AS shift_name,
+              COALESCE(${shiftLabelSql('s')}, 'Unassigned') AS shift_name,
               COALESCE(o.operator_name, NULL)      AS operator_name,
               (e.ended_at IS NULL)                 AS is_open,
               EXTRACT(EPOCH FROM (COALESCE(e.ended_at, NOW()) - e.started_at))::int

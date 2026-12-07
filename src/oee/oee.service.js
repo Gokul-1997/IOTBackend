@@ -10,6 +10,7 @@
 
 const db = require('../db');
 const { plantSql, sharedEntityPlantSql, entityPlantSql: linePlantSql } = require('../lib/read-scope');
+const { shiftLabelSql } = require('../lib/shift-label');
 const { OPERATOR_CTE } = require('../reports/operator-map');
 const { shapeRows } = require('../reports/report.columns');
 const { createExcel } = require('../reports/excel.util');
@@ -93,7 +94,7 @@ exports.getMeta = async (plantId, companyId) => {
 const COLUMNS = [
   { key: 'shift_date',        label: 'Date' },
   { key: 'machine_serial_no', label: 'Machine' },
-  { key: 'shift_code',        label: 'Shift' },
+  { key: 'shift_label',       label: 'Shift' },      // the shift's name, never its code (7 Dec 2026)
   { key: 'operator_name',     label: 'Operator' },
   { key: 'oee',               label: 'OEE (%)',          numeric: true },
   { key: 'availability',      label: 'Availability (%)', numeric: true },
@@ -105,7 +106,9 @@ const COLUMNS = [
 const SORTS = {
   shift_date:        'os.shift_date',
   machine_serial_no: 'm.machine_serial_no',
-  shift_code:        's.shift_code',
+  // both sort by what the column shows, the shift's name (older screens send shift_code)
+  shift_code:        shiftLabelSql('s'),
+  shift_label:       shiftLabelSql('s'),
   oee:               'os.oee',
   availability:      'os.availability',
   performance:       'os.performance',
@@ -170,7 +173,7 @@ function filtersOf(query, plantId, companyId, { rangeRequired = false } = {}) {
   const search = typeof query.search === 'string' ? query.search.trim() : '';
   if (search) {
     const p = params.push(`%${search}%`);
-    where.push(`(m.machine_serial_no ILIKE $${p} OR s.shift_code ILIKE $${p})`);
+    where.push(`(m.machine_serial_no ILIKE $${p} OR s.shift_code ILIKE $${p} OR s.shift_name ILIKE $${p})`);
   }
 
   return { sql: `WHERE ${where.join(' AND ')}${plantSql('m.id', plantId, companyId)}`, params, days };
@@ -198,6 +201,7 @@ const RECORD_SQL = (where, order) => `
     m.machine_serial_no,
     s.shift_code,
     s.shift_name,
+    ${shiftLabelSql('s')} AS shift_label,
     op.operator_name,
     ROUND(os.oee::numeric, 2)                   AS oee,
     ROUND(os.availability::numeric, 2)          AS availability,
@@ -255,7 +259,9 @@ exports.getReports = async (query, plantId, companyId) => {
 /** The columns asked for (?columns=a,b), in the table's order; none asked: all of them. */
 function columnsOf(asked) {
   const keys = (Array.isArray(asked) ? asked : String(asked ?? '').split(','))
-    .map(k => String(k).trim()).filter(Boolean);
+    .map(k => String(k).trim()).filter(Boolean)
+    // a screen from before 7 Dec 2026 asks for the Shift column by its old key
+    .map(k => (k === 'shift_code' ? 'shift_label' : k));
   if (!keys.length) return COLUMNS;
   const unknown = keys.filter(k => !COLUMNS.some(c => c.key === k));
   if (unknown.length) throw fail(400, 'UNKNOWN_COLUMN', `Not a column of OEE Records: ${unknown.join(', ')}`);

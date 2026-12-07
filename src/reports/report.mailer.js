@@ -42,7 +42,7 @@ async function filterLabels(companyId, { line_id = null, machine_id = null, shif
   const { rows } = await db.query(`
     SELECT 1 AS n, 'Line' AS k, name AS v FROM line WHERE id = $2 AND company_id = $1
     UNION ALL SELECT 2, 'Machine', machine_serial_no FROM machines WHERE id = $3 AND company_id = $1
-    UNION ALL SELECT 3, 'Shift', shift_code FROM shifts WHERE id = $4 AND company_id = $1
+    UNION ALL SELECT 3, 'Shift', COALESCE(NULLIF(BTRIM(shift_name), ''), shift_code) FROM shifts WHERE id = $4 AND company_id = $1
     UNION ALL SELECT 4, 'Operator', operator_name FROM operators WHERE id = $5 AND company_id = $1
     ORDER BY n`,
     [companyId, line_id, machine_id, shift_id, operator_id]);

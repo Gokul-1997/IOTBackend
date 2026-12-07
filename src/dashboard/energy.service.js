@@ -38,6 +38,7 @@ const { parsePart, when } = require('./parts');
 const cache = require('./cache');
 const { machineOrder } = require('../lib/machine-order');
 const { tableRows } = require('../lib/table-query');
+const { shiftLabelGroupedSql } = require('../lib/shift-label');
 const energyStore = require('./energy-store');
 const { cleanElectrical, validSql, VERSION: QUALITY_VERSION } = require('../lib/energy-quality');
 
@@ -358,7 +359,7 @@ async function byShift({ companyId, machineId, search, start, end }) {
      energy the collector accumulated per hour, so the split comes from
      there — and is reported as such rather than implied to be meter-exact. */
   const { rows } = await pool.query(
-    `SELECT COALESCE(s.shift_name, 'Unassigned') AS shift_name, ph.shift_id,
+    `SELECT COALESCE(${shiftLabelGroupedSql('s')}, 'Unassigned') AS shift_name, ph.shift_id,
             SUM(ph.energy_kwh)::numeric AS kwh,
             SUM(ph.run_seconds)::bigint              AS run_seconds,
             SUM(ph.produced_qty)::bigint             AS produced

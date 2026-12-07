@@ -5,6 +5,21 @@ const pool = require('../db');
    HELPERS
 ===================================================== */
 
+/** A value longer than its column (a limit set in the database, not here)
+ *  is the user's to shorten, not a server fault. */
+function tooLong(err) {
+  if (err?.code === '22001') throw inputError('Shift code or name is too long');
+  throw err;
+}
+
+/** Every screen names a shift by its name (7 Dec 2026), so it may not be blank. */
+function shiftNameOf(value) {
+  const name = typeof value === 'string' ? value.trim() : '';
+  if (!name) throw inputError('Shift name is required');
+  if (name.length > 50) throw inputError('Shift name must be at most 50 characters');
+  return name;
+}
+
 function timeToMinutes(t) {
   const [h, m] = t.split(':').map(Number);
   return h * 60 + m;
@@ -111,6 +126,7 @@ exports.createShift = async (req) => {
   if (!shift_code || !start_time || !end_time) {
     throw inputError('Shift code, start time and end time are required');
   }
+  const name = shiftNameOf(shift_name);
 
   const breakMin = Number(break_minutes || 0);
 
@@ -133,11 +149,11 @@ exports.createShift = async (req) => {
   `, [
     req.user.company_id,
     shift_code,
-    shift_name || null,
+    name,
     start_time,
     end_time,
     breakMin
-  ]);
+  ]).catch(tooLong);
 
   const newShiftId = result.rows[0].id;
 
@@ -201,13 +217,14 @@ exports.updateShift = async (id, data, company_id) => {
     RETURNING *
   `, [
     data.shift_code ?? current.shift_code,
-    data.shift_name ?? current.shift_name,
+    // a shift saved before names were required keeps none until it is edited with one
+    data.shift_name === undefined || data.shift_name === null ? current.shift_name : shiftNameOf(data.shift_name),
     start_time,
     end_time,
     breakMin,
     id,
     company_id
-  ]);
+  ]).catch(tooLong);
 
   return result.rows[0];
 };

@@ -13,9 +13,15 @@
  *   - IDLE     anything else the machine reports,
  *   - OFF      no sample for longer than a minute — the list's own offline
  *              threshold — or nothing yet this shift.
+ *
+ * The downtime reasons booked on the machine this shift come with it (7 Dec
+ * 2026): a reason the operator entered on the controller (migration 068
+ * records it as a downtime event) used to appear on the page's banner and
+ * the Downtime page, but never on this bar.
  */
 const db = require('../db');
 const { plantSql, sharedEntityPlantSql } = require('../lib/read-scope');
+const { shiftLabel } = require('../lib/shift-label');
 
 const GAP_MS   = 60 * 1000;
 const IST_MS   = 330 * 60 * 1000;
@@ -112,6 +118,90 @@ function buildSegments(rows, lastT, start, upto) {
 /** Milliseconds of [from, to] that fall inside [a, b]. */
 const overlap = (from, to, a, b) => Math.max(0, Math.min(to, b) - Math.max(from, a));
 
+/**
+ * The downtime booked on this machine during [start, upto]: entered by a
+ * person, or reported by the machine with a reason code (source
+ * 'controller', migration 068 — read through to_jsonb so a database
+ * without 068 answers null instead of failing). Clipped to the shift; one
+ * still open runs to now.
+ */
+async function reasonsFor(machineId, companyId, start, upto) {
+  const { rows } = await db.query(`
+    SELECT (EXTRACT(EPOCH FROM e.started_at) * 1000)::bigint AS from_ms,
+           (EXTRACT(EPOCH FROM e.ended_at) * 1000)::bigint AS to_ms,
+           r.code, r.name, r.category,
+           to_jsonb(e)->>'source' AS source,
+           u.username AS entered_by
+      FROM downtime_events e
+      LEFT JOIN downtime_reasons r ON r.id = e.downtime_reason_id
+      LEFT JOIN users u ON u.id = e.entered_by
+     WHERE e.company_id = $1 AND e.machine_id = $2
+       AND e.started_at < $4 AND (e.ended_at IS NULL OR e.ended_at > $3)
+     ORDER BY e.started_at, e.id
+     LIMIT 500`, [companyId, machineId, new Date(start), new Date(upto)]);
+  return joinRepeats(rows.map(r => {
+    const open = r.to_ms === null;
+    const from = Math.max(Number(r.from_ms), start);
+    const to = Math.min(open ? upto : Number(r.to_ms), upto);
+    const text = v => (typeof v === 'string' && v.trim() ? v.trim() : null);
+    return { from, to, open, code: text(r.code), name: text(r.name), category: text(r.category),
+             source: r.source === 'controller' ? 'controller' : 'manual', by: text(r.entered_by) };
+  }).filter(r => r.to > r.from));
+}
+
+/**
+ * One stop, not a row per sample: the machine books its reason code again
+ * after any break in its samples, so the same reason resumed within a minute
+ * (the timeline's own Off threshold) is one block. Input is in start order.
+ */
+function joinRepeats(list) {
+  const out = [];
+  for (const r of list) {
+    const last = out[out.length - 1];
+    if (last && last.code === r.code && last.name === r.name && last.source === r.source && r.from - last.to <= GAP_MS) {
+      if (r.to >= last.to) { last.to = r.to; last.open = r.open; }
+      continue;
+    }
+    out.push({ ...r });
+  }
+  return out;
+}
+
+/** [from, to] intervals merged where they touch or overlap. */
+function union(list) {
+  const out = [];
+  for (const { from, to } of [...list].sort((a, b) => a.from - b.from)) {
+    const last = out[out.length - 1];
+    if (last && from <= last.to) last.to = Math.max(last.to, to);
+    else out.push({ from, to });
+  }
+  return out;
+}
+
+/**
+ * Time on each reason, longest first, and the idle time nobody explained:
+ * idle outside every booked reason and every planned break — the stops a
+ * supervisor has to ask about. A stop logged without a reason explains
+ * nothing, so it counts toward neither.
+ */
+function reasonTotals(segments, reasons, breaks) {
+  const named = reasons.filter(r => r.name || r.code);
+  const byReason = new Map();
+  for (const r of named) {
+    const key = `${r.code ?? ''}|${r.name ?? ''}`;
+    const hit = byReason.get(key) || { code: r.code, name: r.name, category: r.category, ms: 0, count: 0 };
+    hit.ms += r.to - r.from; hit.count += 1;
+    byReason.set(key, hit);
+  }
+  const covered = union([...named, ...breaks]);
+  let unexplained = 0;
+  for (const s of segments) {
+    if (s.state !== 'IDLE') continue;
+    unexplained += (s.to - s.from) - covered.reduce((n, c) => n + overlap(s.from, s.to, c.from, c.to), 0);
+  }
+  return { reasons: [...byReason.values()].sort((a, b) => b.ms - a.ms), idle_without_reason: Math.max(0, unexplained) };
+}
+
 exports.machineTimeline = async (machineId, companyId, nowMs = Date.now()) => {
   const id = Number(machineId);
   if (!Number.isInteger(id) || id <= 0) throw httpError('machine_id must be a positive integer', 400);
@@ -126,7 +216,7 @@ exports.machineTimeline = async (machineId, companyId, nowMs = Date.now()) => {
   const { start, end } = shiftWindow(shift, nowMs);
   const upto = Math.min(nowMs, end);
 
-  const [changes, last, breaks] = await Promise.all([
+  const [changes, last, breaks, reasons] = await Promise.all([
     db.query(`
       WITH s AS (
         SELECT received_at AS t,
@@ -150,7 +240,8 @@ exports.machineTimeline = async (machineId, companyId, nowMs = Date.now()) => {
         FROM telemetry_raw
        WHERE machine_id = $1 AND received_at >= $2 AND received_at <= $3`,
       [id, new Date(start), new Date(upto)]),
-    breaksFor(shift, companyId, start)
+    breaksFor(shift, companyId, start),
+    reasonsFor(id, companyId, start, upto)
   ]);
 
   const rows = changes.rows.map(r => ({ t: Number(r.t), st: r.st, prev_t: r.prev_t === null ? null : Number(r.prev_t) }));
@@ -159,18 +250,21 @@ exports.machineTimeline = async (machineId, companyId, nowMs = Date.now()) => {
   const totals = { elapsed: upto - start, RUNNING: 0, IDLE: 0, ALARM: 0, OFF: 0, breaks: 0 };
   for (const s of segments) totals[s.state] += s.to - s.from;
   for (const b of breaks.list) totals.breaks += overlap(b.from, b.to, start, upto);
+  const why = reasonTotals(segments, reasons, breaks.list);
 
   return {
     shift: {
-      id: shift.id, code: shift.shift_code, name: shift.shift_name,
+      // the name people know the shift by; the code only when no name was entered
+      id: shift.id, code: shift.shift_code, name: shiftLabel(shift),
       start, end, break_minutes: shift.break_minutes
     },
     now: nowMs,
     segments,
     breaks: breaks.list,
     breaks_configured: breaks.configured,
-    totals
+    reasons,
+    totals: { ...totals, reasons: why.reasons, idle_without_reason: why.idle_without_reason }
   };
 };
 
-exports._internal = { buildSegments, shiftWindow };
+exports._internal = { buildSegments, shiftWindow, reasonTotals, union, joinRepeats };

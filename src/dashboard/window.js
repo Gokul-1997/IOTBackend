@@ -78,7 +78,7 @@ async function resolveWindow(companyId, { date, shift_id }) {
   }
 
   const { rows, rowCount } = await db.query(
-    `SELECT id, shift_code, start_time, end_time
+    `SELECT id, shift_code, shift_name, start_time, end_time
      FROM shifts WHERE id = $1 AND company_id = $2${sharedEntityPlantSql('shifts')}`,
     [shiftId, companyId]
   );

@@ -2,6 +2,7 @@ const db = require('../db');
 const { ownedOrThrow } = require('../lib/tenant');
 const { tableQuery, listValues, BLANK } = require('../lib/table-query');
 const { machineOrder } = require('../lib/machine-order');
+const { shiftLabelSql } = require('../lib/shift-label');
 const media = require('../files/media.service');
 
 /* The operator's photo (3 Dec 2026, the user: "operator photo needs to be in
@@ -87,6 +88,8 @@ const ASSIGNED = `SELECT 1 FROM operator_machine_assignments fa
                     JOIN machines fm ON fm.id = fa.machine_id AND fm.company_id = o.company_id
                    WHERE fa.operator_id = o.id AND fa.is_active = TRUE`;
 const MACHINE_ID = /^[1-9][0-9]{0,8}$/;
+// the operator's shift as every screen names it: its name, else its code (7 Dec 2026)
+const SHIFT = shiftLabelSql('s');
 
 exports.list = async (plant_id, query, company_id) => {
   const page = Math.max(1, parseInt(query.page) || 1);
@@ -97,7 +100,7 @@ exports.list = async (plant_id, query, company_id) => {
      query string as it came. */
   const SORTABLE = {
     created_at: 'o.created_at', operator_code: 'o.operator_code', operator_name: 'o.operator_name',
-    skill_level: 'o.skill_level', is_active: 'o.is_active', shift_name: 's.shift_name', machine_count: 'machine_count'
+    skill_level: 'o.skill_level', is_active: 'o.is_active', shift_name: SHIFT, machine_count: 'machine_count'
   };
   const sortBy = SORTABLE[String(query.sortBy || '').replace(/^o\./, '')] || 'o.created_at';
   const order = query.order === 'asc' ? 'ASC' : 'DESC';
@@ -108,12 +111,12 @@ exports.list = async (plant_id, query, company_id) => {
      column; filter the shift and status; search the code and the name. */
   const table = tableQuery(query, {
     sort: {
-      code: 'o.operator_code', name: 'o.operator_name', shift: 's.shift_name', machines: 'COUNT(om.machine_id)', status: 'o.is_active',
+      code: 'o.operator_code', name: 'o.operator_name', shift: SHIFT, machines: 'COUNT(om.machine_id)', status: 'o.is_active',
       // the current machine, by name; operators on none last either way
       machine: dir => `(am.first_machine IS NULL), ${machineOrder('am.first_machine', dir)}`
     },
-    filter: { shift: 's.shift_name', status: 'o.is_active' },
-    search: { code: 'o.operator_code', name: 'o.operator_name', shift: 's.shift_name' }
+    filter: { shift: SHIFT, status: 'o.is_active' },
+    search: { code: 'o.operator_code', name: 'o.operator_name', shift: SHIFT }
   }, values);
   for (const w of table.where) where += ` AND ${w}`;
 
@@ -138,7 +141,7 @@ exports.list = async (plant_id, query, company_id) => {
       AND (
         o.operator_code ILIKE $${values.length}
         OR o.operator_name ILIKE $${values.length}
-        OR s.shift_name ILIKE $${values.length}
+        OR ${SHIFT} ILIKE $${values.length}
       )
     `;
   }
@@ -161,7 +164,7 @@ exports.list = async (plant_id, query, company_id) => {
       o.is_active,
       o.photo_url,
 
-      s.shift_name,
+      ${SHIFT} AS shift_name,
       s.start_time,
       s.end_time,
 
@@ -177,7 +180,7 @@ exports.list = async (plant_id, query, company_id) => {
     ${CURRENT_MACHINES}
 
     ${where}
-    GROUP BY o.id, s.shift_name, s.start_time, s.end_time, am.machines, am.first_machine
+    GROUP BY o.id, s.shift_name, s.shift_code, s.start_time, s.end_time, am.machines, am.first_machine
     ORDER BY ${table.orderBy ? `${table.orderBy}, o.id` : `${sortBy} ${order}`}
     LIMIT ${limit} OFFSET ${offset}
   `;
