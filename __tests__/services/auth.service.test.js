@@ -191,8 +191,9 @@ describe('changeMyPassword', () => {
   test('a wrong current password is rejected before anything is written', async () => {
     mockDb.queueResponse({ rows: [{ password_hash: 'hash:oldpass1' }] });
     bcrypt.compare.mockResolvedValueOnce(false);
+    // 400: the form is wrong, the session is not — a 401 makes the web app refresh and resend
     await expect(auth.changeMyPassword(12, 'wrongpass', 'newpassword1'))
-      .rejects.toMatchObject({ status: 401 });
+      .rejects.toMatchObject({ status: 400, message: 'Current password is incorrect' });
     // only the SELECT ran — no UPDATE for a rejected attempt
     expect(mockDb.calls()).toHaveLength(1);
   });

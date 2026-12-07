@@ -476,7 +476,11 @@ exports.changeMyPassword = async (userId, currentPassword, newPassword) => {
   if (!rows.length) throw { status: 404, message: 'User not found' };
 
   const valid = await bcrypt.compare(currentPassword, rows[0].password_hash);
-  if (!valid) throw { status: 401, message: 'Current password is incorrect' };
+  /* 400, not 401: the session is fine, a field of the form is wrong. A 401 made
+     the web app refresh the session and send the form again (its answer to an
+     expired token), and sign the person out if that refresh failed, before it
+     could say the password was wrong (7 Dec 2026). */
+  if (!valid) throw { status: 400, message: 'Current password is incorrect' };
 
   const sameAsOld = await bcrypt.compare(newPassword, rows[0].password_hash);
   if (sameAsOld) throw { status: 400, message: 'New password must be different from the current one' };
