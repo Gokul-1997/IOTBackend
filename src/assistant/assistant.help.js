@@ -53,9 +53,10 @@ The bell (top right) holds notifications; your name opens Profile, Settings and 
   },
   {
     id: 'downtime', title: 'Downtime and its reasons',
-    keywords: 'downtime down stopped stop reason reasons idle unaccounted loss availability record',
+    keywords: 'downtime down stopped stop reason reasons idle unaccounted loss availability record cost rupees money hour rate',
     text: `- Downtime (top menu): record why a machine stopped — the reason, and when it started and ended.
-- Dashboards → Downtime shows losses by reason, availability, and idle time that nobody gave a reason for ("unaccounted"). The more reasons are recorded, the less is unaccounted.`
+- Dashboards → Downtime shows losses by reason, availability, and idle time that nobody gave a reason for ("unaccounted"). The more reasons are recorded, the less is unaccounted.
+- It also shows what the recorded downtime cost in rupees, by reason and by machine: the hours × that machine's ₹ per hour from Master → Tariff & Rates (Loading for 2 hours on a ₹200-an-hour machine = ₹400). A machine with no rate is not priced.`
   },
   {
     id: 'maintenance', title: 'Maintenance: tickets, schedules and reports',

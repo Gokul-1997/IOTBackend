@@ -20,8 +20,8 @@ const svc = require('../../src/dashboard/downtime.service');
 const company_id = 4;
 
 /* getDowntime fires: measured, alarm, declared, byReason, byCategory,
-   byShift, hourly, list(page + count) — nine queries. */
-function queueAll({ measured = {}, alarm = {}, declared = {}, reasons = [] } = {}) {
+   byShift, hourly, list(page + count), and the cost cells — ten queries. */
+function queueAll({ measured = {}, alarm = {}, declared = {}, reasons = [], events = [], cells = [] } = {}) {
   mockDb.queueResponse(
     { rows: [{ run_seconds: '0', idle_seconds: '0', manual_seconds: '0', ...measured }] },
     { rows: [{ alarm_seconds: '0', ...alarm }] },
@@ -30,8 +30,9 @@ function queueAll({ measured = {}, alarm = {}, declared = {}, reasons = [] } = {
     { rows: [] },
     { rows: [] },
     { rows: [] },
-    { rows: [] },
-    { rows: [{ total: 0 }] }
+    { rows: events },
+    { rows: [{ total: events.length }] },
+    { rows: cells }
   );
 }
 
@@ -264,7 +265,8 @@ describe('export', () => {
 
     expect(Object.keys(rows[0])).toEqual([
       'Machine', 'Shift', 'Start', 'End', 'Duration',
-      'Reason', 'Category', 'Sub reason', 'Operator', 'Status'
+      'Reason', 'Category', 'Sub reason', 'Operator', 'Status',
+      'Hour rate (INR/h)', 'Cost (INR)'
     ]);
     expect(rows[0]['Duration']).toBe('3h 00m');
     expect(rows[0]['Status']).toBe('Closed');
@@ -317,5 +319,175 @@ describe('lost time in rupees', () => {
     expect(res.kpis.alarm_cost).toBeNull();
     expect(res.kpis.cost_machines).toEqual({ priced: 0, of: 3 });
     expect(res.kpis.idle_seconds).toBe(7200);
+  });
+});
+
+/*
+ * Recorded downtime in rupees (8 Dec 2026). The user's example: Loading for
+ * 2 hours on a machine whose hour rate is ₹200 is ₹400 lost. Each machine's
+ * time is priced at its own rate, for every reason and every machine.
+ */
+describe('recorded downtime in rupees', () => {
+  const cell = (over = {}) => ({ machine_id: 7, machine: 'VMC - 1 - F', hour_rate: '200.00', reason_id: 3, reason: 'Loading',
+                                 category: 'PLANNED', events: 1, seconds: 7200, ...over });
+  const pareto = (reason, reason_id, category, seconds) =>
+    ({ reason, reason_id, category, events: 1, seconds: String(seconds), grand_total: String(seconds), cumulative: String(seconds) });
+
+  test('the user\'s example: Loading for 2 hours at ₹200 an hour is ₹400', async () => {
+    queueAll({ reasons: [pareto('Loading', 3, 'PLANNED', 7200)], cells: [cell()] });
+    const d = await svc.getDowntime({ company_id });
+
+    expect(d.kpis.downtime_cost).toBe(400);
+    expect(d.kpis.downtime_cost_machines).toEqual({ priced: 1, of: 1 });
+    expect(d.by_reason[0]).toMatchObject({ reason: 'Loading', seconds: 7200, cost: 400, unpriced_seconds: 0, machines: 1, priced_machines: 1 });
+    expect(d.by_machine).toEqual([{
+      machine_id: 7, machine: 'VMC - 1 - F', hour_rate: 200, events: 1, seconds: 7200, cost: 400,
+      reasons: [{ reason_id: 3, reason: 'Loading', category: 'PLANNED', events: 1, seconds: 7200, cost: 400 }]
+    }]);
+  });
+
+  test('each machine at its own rate, for every reason; costliest machine first', async () => {
+    queueAll({
+      reasons: [pareto('Loading', 3, 'PLANNED', 10800), pareto('Tool change', 4, 'CHANGEOVER', 18000)],
+      cells: [
+        cell(),                                                                  // VMC-1 Loading 2h × ₹200 = ₹400
+        cell({ reason_id: 4, reason: 'Tool change', category: 'CHANGEOVER', seconds: 18000 }),  // VMC-1 5h × ₹200 = ₹1,000
+        cell({ machine_id: 25, machine: 'HMC - 7 - F', hour_rate: '500.00', seconds: 3600 })    // HMC-7 Loading 1h × ₹500 = ₹500
+      ]
+    });
+    const d = await svc.getDowntime({ company_id });
+
+    expect(d.kpis.downtime_cost).toBe(1900);
+    expect(d.by_reason.map(r => [r.reason, r.cost, r.machines])).toEqual([['Loading', 900, 2], ['Tool change', 1000, 1]]);
+    expect(d.by_machine.map(m => [m.machine, m.hour_rate, m.seconds, m.cost])).toEqual([
+      ['VMC - 1 - F', 200, 25200, 1400],
+      ['HMC - 7 - F', 500, 3600, 500]
+    ]);
+    // a machine's reasons, costliest first
+    expect(d.by_machine[0].reasons.map(r => [r.reason, r.cost])).toEqual([['Tool change', 1000], ['Loading', 400]]);
+  });
+
+  test('a machine with no hour rate is left out of the rupees — never counted as ₹0 — and the screen is told', async () => {
+    queueAll({
+      reasons: [pareto('Loading', 3, 'PLANNED', 9000)],
+      cells: [cell(), cell({ machine_id: 30, machine: 'VMC - 9 - M', hour_rate: null, seconds: 1800 })]
+    });
+    const d = await svc.getDowntime({ company_id });
+
+    expect(d.kpis.downtime_cost).toBe(400);
+    expect(d.kpis.downtime_cost_machines).toEqual({ priced: 1, of: 2 });
+    expect(d.kpis.downtime_unpriced_seconds).toBe(1800);
+    expect(d.by_reason[0]).toMatchObject({ cost: 400, unpriced_seconds: 1800, machines: 2, priced_machines: 1 });
+    // after every priced machine, with no rupee figure
+    expect(d.by_machine.map(m => [m.machine, m.hour_rate, m.cost])).toEqual([['VMC - 1 - F', 200, 400], ['VMC - 9 - M', null, null]]);
+    expect(d.by_machine[1].reasons[0].cost).toBeNull();
+  });
+
+  test('no machine with a rate: no rupee figure at all', async () => {
+    queueAll({ reasons: [pareto('Loading', 3, 'PLANNED', 7200)], cells: [cell({ hour_rate: null })] });
+    const d = await svc.getDowntime({ company_id });
+    expect(d.kpis.downtime_cost).toBeNull();
+    expect(d.kpis.downtime_cost_machines).toEqual({ priced: 0, of: 1 });
+    expect(d.by_reason[0].cost).toBeNull();
+  });
+
+  test('a rate of ₹0 that someone set is a real ₹0, unlike a missing one', async () => {
+    queueAll({ reasons: [pareto('Loading', 3, 'PLANNED', 7200)], cells: [cell({ hour_rate: '0.00' })] });
+    const d = await svc.getDowntime({ company_id });
+    expect(d.kpis.downtime_cost).toBe(0);
+    expect(d.kpis.downtime_cost_machines).toEqual({ priced: 1, of: 1 });
+  });
+
+  test('totals are summed before rounding, not added up from rounded parts', async () => {
+    // three stops of 1,000 s at ₹200 an hour: ₹55.56 each, ₹166.67 together
+    queueAll({
+      reasons: [pareto('Loading', 3, 'PLANNED', 3000)],
+      cells: [cell({ seconds: 1000 }), cell({ machine_id: 8, machine: 'VMC - 2 - F', seconds: 1000 }),
+              cell({ machine_id: 9, machine: 'VMC - 3 - F', seconds: 1000 })]
+    });
+    const d = await svc.getDowntime({ company_id });
+    expect(d.kpis.downtime_cost).toBe(167);
+    expect(d.by_reason[0].cost).toBe(167);
+    expect(d.by_machine.map(m => m.cost)).toEqual([56, 56, 56]);
+  });
+
+  test('a reason with no name and a machine that is gone still add up', async () => {
+    queueAll({
+      reasons: [pareto('Unspecified', null, 'UNKNOWN', 3600)],
+      cells: [cell({ machine_id: null, machine: '--', reason_id: null, reason: 'Unspecified', category: 'UNKNOWN', hour_rate: null, seconds: 3600 })]
+    });
+    const d = await svc.getDowntime({ company_id });
+    expect(d.by_reason[0]).toMatchObject({ reason: 'Unspecified', cost: null, unpriced_seconds: 3600 });
+    expect(d.by_machine[0]).toMatchObject({ machine: '--', cost: null, seconds: 3600 });
+  });
+
+  test('priced from the same clamped seconds as every other total, at each machine\'s own rate', async () => {
+    queueAll();
+    await svc.getDowntime({ company_id, machine_id: 7, shift_id: 2 });
+    const q = mockDb.calls().at(-1);
+    expect(q.text).toMatch(/FROM downtime_events e/);
+    expect(q.text).toMatch(/LEAST\(COALESCE\(e\.ended_at, NOW\(\)\), \$3/);
+    expect(q.text).toMatch(/GREATEST\(e\.started_at, \$2/);
+    expect(q.text).toMatch(/m\.hour_rate/);
+    expect(q.text).toMatch(/GROUP BY e\.machine_id, m\.machine_serial_no, m\.hour_rate, e\.downtime_reason_id/);
+    // the page's filters narrow the rupees as they narrow the hours
+    expect(q.text).toMatch(/e\.machine_id = \$4/);
+    expect(q.text).toMatch(/e\.shift_id = \$5/);
+    expect(q.params).toEqual([company_id, expect.any(String), expect.any(String), 7, 2]);
+  });
+
+  test('the tiles alone bring the rupee total but no by-machine list', async () => {
+    mockDb.queueResponse(
+      { rows: [{ run_seconds: '0', idle_seconds: '0', manual_seconds: '0' }] },
+      { rows: [{ alarm_seconds: '0' }] },
+      { rows: [{ events: 1, downtime_seconds: '7200', open_events: 0 }] },
+      { rows: [cell()] }
+    );
+    const d = await svc.getDowntime({ company_id, part: 'kpis' });
+    expect(d.kpis.downtime_cost).toBe(400);
+    expect(d.by_machine).toBeUndefined();
+    expect(d.by_reason).toBeUndefined();
+  });
+
+  test('the tables bring the reasons and machines with their rupees', async () => {
+    mockDb.queueResponse(
+      { rows: [pareto('Loading', 3, 'PLANNED', 7200)] },
+      { rows: [] }, { rows: [{ total: 0 }] },
+      { rows: [cell()] }
+    );
+    const d = await svc.getDowntime({ company_id, part: 'table' });
+    expect(d.by_reason[0].cost).toBe(400);
+    expect(d.by_machine[0].cost).toBe(400);
+    expect(d.kpis).toBeUndefined();
+  });
+
+  test('each stop in the list carries its own cost: its duration at its machine\'s rate', async () => {
+    queueAll({ events: [
+      { id: 1, machine_serial_no: 'VMC - 1 - F', duration_seconds: 7200, hour_rate: '200.00', reason: 'Loading', is_open: false },
+      { id: 2, machine_serial_no: 'VMC - 9 - M', duration_seconds: 1800, hour_rate: null, reason: 'Loading', is_open: false }
+    ] });
+    const d = await svc.getDowntime({ company_id });
+    expect(d.events.data.map(e => [e.hour_rate, e.cost])).toEqual([[200, 400], [null, null]]);
+  });
+
+  test('the list can be sorted by cost, the stops with no rate last either way', async () => {
+    queueAll();
+    await svc.getDowntime({ company_id, sort: 'cost', dir: 'desc' });
+    const list = mockDb.calls().find(c => /LIMIT \$\d+ OFFSET/.test(c.text));
+    expect(list.text).toMatch(/\* m\.hour_rate\) DESC NULLS LAST, e\.started_at DESC/);
+  });
+
+  test('the export prices each stop, and leaves a machine with no rate blank', async () => {
+    mockDb.queueResponse(
+      { rows: [
+        { id: 1, machine_serial_no: 'VMC - 1 - F', shift_name: 'Morning', started_at: '2026-12-08T03:30:00Z', ended_at: '2026-12-08T05:30:00Z',
+          duration_seconds: 7200, reason: 'Loading', category: 'PLANNED', sub_reason: null, operator_name: null, is_open: false, hour_rate: '200.00' },
+        { id: 2, machine_serial_no: 'VMC - 9 - M', shift_name: 'Morning', started_at: '2026-12-08T03:30:00Z', ended_at: '2026-12-08T04:00:00Z',
+          duration_seconds: 1800, reason: 'Loading', category: 'PLANNED', sub_reason: null, operator_name: null, is_open: false, hour_rate: null }
+      ] },
+      { rows: [{ total: 2 }] }
+    );
+    const rows = await svc.getExportRows({ company_id });
+    expect(rows.map(r => [r['Hour rate (INR/h)'], r['Cost (INR)']])).toEqual([[200, 400], ['', '']]);
   });
 });

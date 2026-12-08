@@ -361,7 +361,7 @@ const TOOLS = {
     access: ACCESS.downtime,
     definition: {
       name: 'downtime_summary',
-      description: 'Downtime for a period (as Dashboards → Downtime): recorded downtime by reason and category, run and idle time, availability, idle time with no reason recorded, and its cost at the machines\' hour rates. Optionally one machine and/or one shift.',
+      description: 'Downtime for a period (as Dashboards → Downtime): recorded downtime by reason, machine and category with what it cost at each machine\'s hour rate, run and idle time, availability, idle time with no reason recorded, and its cost. Optionally one machine and/or one shift.',
       input_schema: dated()
     },
     async run(user, input, ctx) {
@@ -381,9 +381,14 @@ const TOOLS = {
           totals: { recorded_downtime_hours: hours(k.total_downtime_seconds), events: k.downtime_events, still_open: k.open_events,
                     run_hours: hours(k.run_seconds), idle_hours: hours(k.idle_seconds), alarm_hours: hours(k.alarm_seconds),
                     availability_pct: num(k.availability_pct), idle_with_no_reason_hours: hours(k.unaccounted_seconds),
-                    reason_coverage_pct: num(k.reason_coverage_pct), idle_cost: num(k.idle_cost), alarm_cost: num(k.alarm_cost) },
+                    reason_coverage_pct: num(k.reason_coverage_pct), idle_cost: num(k.idle_cost), alarm_cost: num(k.alarm_cost),
+                    // rupees: hours × each machine's own hour rate; null where no machine has one
+                    recorded_downtime_cost: num(k.downtime_cost),
+                    machines_with_hour_rate: k.downtime_cost_machines?.priced ?? null, machines_with_downtime: k.downtime_cost_machines?.of ?? null },
           by_reason: (d.by_reason || []).slice(0, 8).map(r => ({ reason: r.reason, category: r.category, events: r.events,
-                                                                  hours: hours(r.seconds), share_pct: r.share_pct })),
+                                                                  hours: hours(r.seconds), share_pct: r.share_pct, cost: num(r.cost) })),
+          by_machine: (d.by_machine || []).slice(0, 8).map(m => ({ machine: m.machine, hour_rate: num(m.hour_rate),
+                                                                    hours: hours(m.seconds), cost: num(m.cost) })),
           by_category: (d.by_category || []).map(c => ({ category: c.category, events: c.events, hours: hours(c.seconds) }))
         },
         source

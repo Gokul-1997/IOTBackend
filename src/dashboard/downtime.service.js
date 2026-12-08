@@ -33,6 +33,7 @@ const { machineOrder } = require('../lib/machine-order');
 const HEAD = {
   sort: {
     started: 'e.started_at', ended: 'e.ended_at', duration: 'EXTRACT(EPOCH FROM (COALESCE(e.ended_at, NOW()) - e.started_at))',
+    cost: '(EXTRACT(EPOCH FROM (COALESCE(e.ended_at, NOW()) - e.started_at)) * m.hour_rate)',
     machine: dir => machineOrder('m.machine_serial_no', dir), shift: shiftLabelSql('s'), reason: 'r.name', category: 'r.category',
     operator: 'o.operator_name', status: '(e.ended_at IS NULL)'
   },
@@ -274,6 +275,119 @@ async function byShift(filter) {
                           events: Number(r.events), seconds: Number(r.seconds) }));
 }
 
+/* ─────────────────────────────────────────────────────────────
+   Recorded downtime in rupees (8 Dec 2026, the user: "Loading for 2 hours
+   on a machine at ₹200 an hour is ₹400 lost — show it for every reason
+   and every machine"). Hours × that machine's own hour rate, set on
+   Master → Tariff & Rates.
+   ───────────────────────────────────────────────────────────── */
+
+/**
+ * The recorded downtime of each machine for each reason, clamped to the
+ * window like every other total here, with the machine's hour rate. Every
+ * rupee figure on the screen — the tile, by reason, by machine — is summed
+ * from these same rows, so they agree with one another.
+ */
+async function costCells(filter) {
+  const { rows } = await pool.query(
+    `SELECT e.machine_id,
+            COALESCE(m.machine_serial_no, '--')  AS machine,
+            m.hour_rate,
+            e.downtime_reason_id                 AS reason_id,
+            COALESCE(r.name, 'Unspecified')      AS reason,
+            COALESCE(r.category, 'UNKNOWN')      AS category,
+            COUNT(*)::int                        AS events,
+            COALESCE(SUM(${CLAMPED}), 0)::float  AS seconds
+       FROM downtime_events e
+       LEFT JOIN downtime_reasons r ON r.id = e.downtime_reason_id
+       LEFT JOIN machines m         ON m.id = e.machine_id
+       ${filter.sql}
+      GROUP BY e.machine_id, m.machine_serial_no, m.hour_rate, e.downtime_reason_id, r.name, r.category`,
+    filter.params
+  );
+  return rows.map(r => {
+    const seconds = Math.max(0, Number(r.seconds) || 0);
+    const rate = r.hour_rate === null || r.hour_rate === undefined || !Number.isFinite(Number(r.hour_rate)) ? null : Number(r.hour_rate);
+    return {
+      machine_id: r.machine_id, machine: r.machine, hour_rate: rate,
+      reason_id: r.reason_id, reason: r.reason, category: r.category,
+      events: Number(r.events) || 0, seconds,
+      // unrounded until it is shown, so a total is not a sum of roundings;
+      // null — never 0 — for a machine with no rate: its time is not free
+      exact: rate === null ? null : (seconds * rate) / 3600
+    };
+  });
+}
+
+/** The same key for a reason in the Pareto rows and in the cells. */
+const reasonKey = r => `${r.reason_id ?? ''}|${r.reason}|${r.category}`;
+
+/** Rupees for a set of cells: null when none of them has an hour rate. */
+function rupees(cells) {
+  const priced = cells.filter(c => c.exact !== null);
+  return priced.length ? Math.round(priced.reduce((sum, c) => sum + c.exact, 0)) : null;
+}
+
+const secondsOf = cells => Math.round(cells.reduce((sum, c) => sum + c.seconds, 0));
+const unpricedSeconds = cells => secondsOf(cells.filter(c => c.exact === null));
+const machineCount = cells => new Set(cells.map(c => c.machine_id)).size;
+
+/** The tile: what all of it cost, and how many of the machines that covers. */
+function costTotals(cells) {
+  return {
+    downtime_cost: rupees(cells),
+    downtime_cost_machines: { priced: machineCount(cells.filter(c => c.exact !== null)), of: machineCount(cells) },
+    downtime_unpriced_seconds: unpricedSeconds(cells)
+  };
+}
+
+/** Each Pareto row with what its downtime cost, across every machine it happened on. */
+function withCost(reasons, cells) {
+  const byKey = new Map();
+  for (const c of cells) {
+    const key = reasonKey(c);
+    if (!byKey.has(key)) byKey.set(key, []);
+    byKey.get(key).push(c);
+  }
+  return reasons.map(r => {
+    const mine = byKey.get(reasonKey(r)) || [];
+    return {
+      ...r,
+      cost: rupees(mine),
+      unpriced_seconds: unpricedSeconds(mine),
+      machines: machineCount(mine),
+      priced_machines: machineCount(mine.filter(c => c.exact !== null))
+    };
+  });
+}
+
+/**
+ * Each machine with its rate, its recorded downtime, what that cost, and
+ * the reasons it went on. Costliest first; machines with no rate after every
+ * priced one, longest downtime first — they are the ones to give a rate.
+ */
+function byMachine(cells) {
+  const machines = new Map();
+  for (const c of cells) {
+    const key = c.machine_id ?? 'none';
+    if (!machines.has(key)) machines.set(key, { machine_id: c.machine_id, machine: c.machine, hour_rate: c.hour_rate, cells: [] });
+    machines.get(key).cells.push(c);
+  }
+  const order = (a, b) => (b.cost ?? -1) - (a.cost ?? -1) || b.seconds - a.seconds;
+  return [...machines.values()].map(m => ({
+    machine_id: m.machine_id,
+    machine: m.machine,
+    hour_rate: m.hour_rate,
+    events: m.cells.reduce((sum, c) => sum + c.events, 0),
+    seconds: secondsOf(m.cells),
+    cost: rupees(m.cells),
+    reasons: m.cells.map(c => ({
+      reason_id: c.reason_id, reason: c.reason, category: c.category, events: c.events,
+      seconds: Math.round(c.seconds), cost: c.exact === null ? null : Math.round(c.exact)
+    })).sort((a, b) => order(a, b) || a.reason.localeCompare(b.reason))
+  })).sort((a, b) => order(a, b) || String(a.machine).localeCompare(String(b.machine), undefined, { numeric: true }));
+}
+
 /** Hourly profile across the window — when in the day machines stop. */
 async function hourlyTrend(filter) {
   const { rows } = await pool.query(
@@ -325,6 +439,7 @@ async function list(base, q = {}) {
               COALESCE(m.machine_serial_no, '--')  AS machine_serial_no,
               COALESCE(${shiftLabelSql('s')}, 'Unassigned') AS shift_name,
               COALESCE(o.operator_name, NULL)      AS operator_name,
+              m.hour_rate,
               (e.ended_at IS NULL)                 AS is_open,
               EXTRACT(EPOCH FROM (COALESCE(e.ended_at, NOW()) - e.started_at))::int
                                                    AS duration_seconds
@@ -352,8 +467,18 @@ async function list(base, q = {}) {
 
   const total = countRes.rows[0].total;
   return {
-    data: dataRes.rows, total, page: pageNum, limit: limitNum,
+    data: dataRes.rows.map(eventCost), total, page: pageNum, limit: limitNum,
     totalPages: Math.max(1, Math.ceil(total / limitNum))
+  };
+}
+
+/** A stop's own cost: its duration, as the row shows it, at its machine's hour rate. */
+function eventCost(e) {
+  const rate = e.hour_rate === null || e.hour_rate === undefined || !Number.isFinite(Number(e.hour_rate)) ? null : Number(e.hour_rate);
+  return {
+    ...e,
+    hour_rate: rate,
+    cost: rate === null ? null : Math.round(((Number(e.duration_seconds) || 0) * rate) / 3600)
   };
 }
 
@@ -378,7 +503,7 @@ exports.getDowntime = async (q = {}) => {
     category: q.category, search: (q.search || '').trim(), start, end
   });
 
-  const [measured, alarms, declared, reasons, categories, shifts, hourly, rows] =
+  const [measured, alarms, declared, reasons, categories, shifts, hourly, rows, cells] =
     await Promise.all([
       when(want.kpis, () => measuredTime({ companyId, machineId, shiftId, start, end })),
       when(want.kpis, () => alarmTime({ companyId, machineId, start, end })),
@@ -387,8 +512,11 @@ exports.getDowntime = async (q = {}) => {
       when(want.charts, () => byCategory(filter)),
       when(want.charts, () => byShift(filter)),
       when(want.charts, () => hourlyTrend(filter)),
-      when(want.table, () => list(filter, q))
+      when(want.table, () => list(filter, q)),
+      // every part shows rupees: the tile, the cost charts, the cost columns
+      costCells(filter)
     ]);
+  const pricedReasons = want.charts || want.table ? withCost(reasons, cells) : null;
 
   /*
    * Idle time is measured; declared downtime is typed in by people. The
@@ -419,6 +547,8 @@ exports.getDowntime = async (q = {}) => {
         idle_cost:              measured.idle_cost,
         alarm_cost:             alarms.cost,
         cost_machines:          { priced: measured.priced_machines, of: measured.machines },
+        // the recorded downtime in rupees, machine by machine at its own rate
+        ...costTotals(cells),
         availability_pct:       measured.availability_pct,
         unaccounted_seconds:    unaccounted,
         // how much of the idle time actually has a reason against it
@@ -428,12 +558,12 @@ exports.getDowntime = async (q = {}) => {
       }
     }),
     ...(want.charts && {
-      top_reasons: reasons.slice(0, 5),
+      top_reasons: pricedReasons.slice(0, 5),
       by_category: categories,
       by_shift:    shifts,
       hourly:      hourly
     }),
-    ...((want.charts || want.table) && { by_reason: reasons }),
+    ...((want.charts || want.table) && { by_reason: pricedReasons, by_machine: byMachine(cells) }),
     ...(want.table && { events: rows }),
     updated_at:  new Date().toISOString()
   };
@@ -458,6 +588,8 @@ exports.getExportRows = async (q = {}) => {
   };
   const stamp = d => d ? new Date(d).toISOString().replace('T', ' ').slice(0, 19) : '';
 
+  // blank, never 0, where the machine has no hour rate
+  const nz = v => (v === null || v === undefined ? '' : v);
   return rows.data.map(r => ({
     'Machine':     r.machine_serial_no,
     'Shift':       r.shift_name,
@@ -468,9 +600,12 @@ exports.getExportRows = async (q = {}) => {
     'Category':    r.category,
     'Sub reason':  r.sub_reason || '',
     'Operator':    r.operator_name || 'Unassigned',
-    'Status':      r.is_open ? 'Open' : 'Closed'
+    'Status':      r.is_open ? 'Open' : 'Closed',
+    'Hour rate (INR/h)': nz(r.hour_rate),
+    'Cost (INR)':  nz(r.cost)
   }));
 };
 
 exports.resolveRange = resolveRange;
 exports.eventFilter = eventFilter;
+exports._internal = { costTotals, withCost, byMachine, eventCost };

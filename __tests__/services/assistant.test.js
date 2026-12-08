@@ -690,14 +690,22 @@ describe('the rest of the company', () => {
     database();
     const spy = jest.spyOn(require('../../src/dashboard/downtime.service'), 'getDowntime').mockResolvedValue({
       kpis: { total_downtime_seconds: 7200, downtime_events: 4, open_events: 1, run_seconds: 36000, idle_seconds: 10800, alarm_seconds: 1800,
-              availability_pct: 76.9, unaccounted_seconds: 3600, reason_coverage_pct: 66.7, idle_cost: 1500, alarm_cost: 250 },
-      by_reason: [{ reason: 'No material', reason_id: 3, category: 'MATERIAL', events: 3, seconds: 5400, share_pct: 75 }],
+              availability_pct: 76.9, unaccounted_seconds: 3600, reason_coverage_pct: 66.7, idle_cost: 1500, alarm_cost: 250,
+              downtime_cost: 1100, downtime_cost_machines: { priced: 1, of: 2 } },
+      by_reason: [{ reason: 'No material', reason_id: 3, category: 'MATERIAL', events: 3, seconds: 5400, share_pct: 75, cost: 1100 }],
+      by_machine: [{ machine_id: 7, machine: 'VMC - 1 - F', hour_rate: 200, seconds: 5400, cost: 300, reasons: [] },
+                   { machine_id: 9, machine: 'VMC - 9 - M', hour_rate: null, seconds: 1800, cost: null, reasons: [] }],
       by_category: [{ category: 'MATERIAL', events: 3, seconds: 5400 }]
     });
     const r = await run('downtime_summary', { date_from: '2026-10-20', date_to: '2026-10-22' });
     expect(spy.mock.calls[0][0]).toMatchObject({ company_id: 5, from: '2026-10-20', to: '2026-10-22', part: 'kpis,charts' });
-    expect(r.out.totals).toMatchObject({ recorded_downtime_hours: 2, availability_pct: 76.9, idle_with_no_reason_hours: 1 });
-    expect(r.out.by_reason).toEqual([{ reason: 'No material', category: 'MATERIAL', events: 3, hours: 1.5, share_pct: 75 }]);
+    expect(r.out.totals).toMatchObject({ recorded_downtime_hours: 2, availability_pct: 76.9, idle_with_no_reason_hours: 1,
+                                         recorded_downtime_cost: 1100, machines_with_hour_rate: 1, machines_with_downtime: 2 });
+    expect(r.out.by_reason).toEqual([{ reason: 'No material', category: 'MATERIAL', events: 3, hours: 1.5, share_pct: 75, cost: 1100 }]);
+    // each machine with its own rate; one with no rate says so (null), never ₹0 — and no ids
+    expect(r.out.by_machine).toEqual([{ machine: 'VMC - 1 - F', hour_rate: 200, hours: 1.5, cost: 300 },
+                                      { machine: 'VMC - 9 - M', hour_rate: null, hours: 0.5, cost: null }]);
+    expect(JSON.stringify(r.out)).not.toMatch(/"(machine_id|reason_id|id)"/);
     spy.mockRestore();
   });
 
