@@ -15,7 +15,9 @@ router.post("/entry", auth, access('page:quality:edit'), validate({
   shift_id:    { required: true, label: 'Shift' },
   date:        { required: true, label: 'Date' },
   reject_qty:  { type: 'number', min: 0, label: 'Reject quantity' },
-  rework_qty:  { type: 'number', min: 0, label: 'Rework quantity' }
+  rework_qty:  { type: 'number', min: 0, label: 'Rework quantity' },
+  // each reason with its own quantity: [{ kind: 'REJECT' | 'REWORK', qty, reason }]
+  lines:       { type: 'array', label: 'Reason lines' }
 }), controller.upsertQualityEntry);
 
 module.exports = router;

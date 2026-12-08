@@ -57,14 +57,65 @@ describe('the standard cycle time', () => {
       { rows: [{ hour_start: '2026-11-24T03:30:00Z', produced: 30, run_seconds: 2880 }] },
       { rows: [{ seconds: 95, part_name: 'Gear housing', part_number: null }] });
     const data = await getCycleTime(19, 4, { date: '2026-11-24' });
-    expect(data.points).toEqual([{ hour_start: '2026-11-24T03:30:00Z', produced: 30, run_seconds: 2880, cycle_seconds: 96 }]);
+    expect(data.points).toEqual([{ hour_start: '2026-11-24T03:30:00Z', produced: 30, run_seconds: 2880, cycle_seconds: 96,
+      standard_seconds: null, part_name: null, part_number: null }]);
     expect(data.standard).toEqual({ seconds: 95, part_name: 'Gear housing', part_number: null });
   });
 
-  test('an earlier date reads no job at all', async () => {
+  test('an earlier date has no standard "now": that day may have run another part', async () => {
     mockDb.queueResponse({ rows: [{ id: 19, machine_serial_no: 'VMC19' }] }, { rows: [] });
     const data = await getCycleTime(19, 4, { date: '2026-11-23' });
     expect(data.standard).toBeNull();
+    expect(mockDb.calls().some(c => /is_active = TRUE\s+LIMIT 1/.test(c.text))).toBe(false);
+  });
+});
+
+/*
+ * Two or three components in a day (8 Dec 2026): each hour is measured
+ * against the standard of the job that ran in it, not the one on now.
+ */
+describe('each hour\'s standard', () => {
+  const IST = (hhmm, date = '2026-11-24') => Date.parse(`${date}T${hhmm}:00+05:30`);
+  const job = (id, from, to, extra = {}) => ({ id, from_ms: String(from), to_ms: to === null ? null : String(to), is_active: to === null,
+    part_name: `Part ${id}`, part_number: `P-${id}`, operation_number: '10', standard_seconds: 90, ...extra });
+
+  test('is the job that ran in the hour; an hour two jobs shared takes the longer one', async () => {
+    mockDb.queueResponse(
+      { rows: [{ id: 19, machine_serial_no: 'VMC19' }] },
+      { rows: [
+        { hour_start: new Date(IST('09:00')), produced: 30, run_seconds: 2880 },
+        { hour_start: new Date(IST('10:00')), produced: 20, run_seconds: 2400 },
+        { hour_start: new Date(IST('11:00')), produced: 25, run_seconds: 3000 }
+      ] },
+      { rows: [{ seconds: 120, part_name: 'Part 8', part_number: 'P-8' }] },
+      { rows: [
+        job(7, IST('08:00'), IST('10:40'), { standard_seconds: 95.04 }),   // 40 min of the 10:00 hour
+        job(8, IST('10:40'), null, { standard_seconds: 120 })              // 20 min of it, and on since
+      ] });
+    const data = await getCycleTime(19, 4, { date: '2026-11-24' });
+    expect(data.points.map(p => [p.standard_seconds, p.part_number])).toEqual([[95, 'P-7'], [95, 'P-7'], [120, 'P-8']]);
+    expect(data.jobs).toEqual([
+      { from: IST('08:00'), to: IST('10:40'), open: false, part_name: 'Part 7', part_number: 'P-7', operation_number: '10', standard_seconds: 95 },
+      { from: IST('10:40'), to: NOW, open: true, part_name: 'Part 8', part_number: 'P-8', operation_number: '10', standard_seconds: 120 }
+    ]);
+    const q = mockDb.calls().find(c => /FROM machine_current_job j\s+LEFT JOIN components/.test(c.text));
+    expect(q.params).toEqual([4, 19, new Date(IST('00:00')), new Date(NOW)]);
+  });
+
+  test('an earlier day is measured against the jobs it ran', async () => {
+    mockDb.queueResponse(
+      { rows: [{ id: 19, machine_serial_no: 'VMC19' }] },
+      { rows: [{ hour_start: '2026-11-23T04:30:00Z', produced: 10, run_seconds: 1000 }] },   // 10:00 IST
+      { rows: [job(5, IST('06:00', '2026-11-23'), IST('18:00', '2026-11-23'), { standard_seconds: 100 })] });
+    const data = await getCycleTime(19, 4, { date: '2026-11-23' });
+    expect(data.standard).toBeNull();
+    expect(data.points[0]).toMatchObject({ cycle_seconds: 100, standard_seconds: 100, part_name: 'Part 5' });
+  });
+
+  test('a day still to come reads no jobs', async () => {
+    mockDb.queueResponse({ rows: [{ id: 19, machine_serial_no: 'VMC19' }] }, { rows: [] });
+    const data = await getCycleTime(19, 4, { date: '2026-11-25' });
+    expect(data.jobs).toEqual([]);
     expect(mockDb.calls().some(c => /machine_current_job/.test(c.text))).toBe(false);
   });
 });

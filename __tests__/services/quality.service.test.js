@@ -12,15 +12,15 @@
  *    TC-QS-07  does NOT upsert oee_shift_summary when produced = 0
  *    TC-QS-08  uses COALESCE(shift_date, created_at::date) to read quality entries
  *
- *  upsertQualityEntryService
- *    TC-QU-01  creates new entry when none exists
- *    TC-QU-02  updates existing entry when found for same machine+shift+date
- *    TC-QU-03  stores shift_date on INSERT
- *    TC-QU-04  updates shift_date on UPDATE
+ *  upsertQualityEntryService — reason lines (8 Dec 2026): each reason with
+ *  its own quantity is a row of its own; a save replaces the saved lines.
+ *    TC-QU-01  creates the lines when none exist
+ *    TC-QU-02  replaces the lines saved for the same machine+shift+date
+ *    TC-QU-03  stores shift_date on every line
  *    TC-QU-05  422 when reject+rework exceeds produced_qty
  *    TC-QU-06  skips produce validation when produced = 0 (no production data yet)
- *    TC-QU-07  returns { action: 'created' } on insert
- *    TC-QU-08  returns { action: 'updated' } on update
+ *    TC-QU-07  returns { action: 'created' } on a first save
+ *    TC-QU-08  returns { action: 'updated' } when lines were saved before
  */
 
 jest.mock('../../src/db', () => require('../helpers/mockDb').mockDb);
@@ -64,7 +64,8 @@ function queueDashboard({
     { rows: [MACHINE_ROW] },                                  // machine
     { rows: [SHIFT_ROW] },                                    // shift
     { rows: hourly.length ? hourly : [{ hour_start: '2026-05-06T02:30:00Z', produced_qty: produced, run_seconds: runSeconds, idle_seconds: 0, cycle_time_seconds: 60, planned_seconds: 3600 }] }, // one observed shift query
-    { rows: [{ reject, rework, rejection_reason: rejectionReason, rework_reason: reworkReason }] } // quality entries
+    { rows: [{ id: 1, reject_qty: reject, rework_qty: rework, rejection_reason: rejectionReason, rework_reason: reworkReason }] }, // quality entries
+    { rows: [] }                                              // reasons used lately
   );
 }
 
@@ -103,6 +104,39 @@ describe('getQualityDashboardService', () => {
     queueDashboard({ reject: 2, rework: 1, rejectionReason: 'Diameter out of tolerance', reworkReason: 'Burr removal' });
     const result = await quality.getQualityDashboardService(BASE_ARGS);
     expect(result.quality_reasons).toEqual({ rejection: 'Diameter out of tolerance', rework: 'Burr removal' });
+    // an older row holding both quantities reads as two lines
+    expect(result.quality_lines).toEqual([
+      { kind: 'REJECT', qty: 2, reason: 'Diameter out of tolerance' },
+      { kind: 'REWORK', qty: 1, reason: 'Burr removal' }
+    ]);
+  });
+
+  test('every reason line with its own quantity, in the order entered; the totals are their sum', async () => {
+    mockDb.queueResponse(
+      { rows: [MACHINE_ROW] }, { rows: [SHIFT_ROW] },
+      { rows: [{ hour_start: '2026-05-06T02:30:00Z', produced_qty: 10, run_seconds: 1800, idle_seconds: 0, cycle_time_seconds: 60, planned_seconds: 3600 }] },
+      { rows: [
+        { id: 7, reject_qty: 2, rework_qty: 0, rejection_reason: 'Hole oversize', rework_reason: null },
+        { id: 8, reject_qty: 1, rework_qty: 0, rejection_reason: '  Not   fit ', rework_reason: null },
+        { id: 9, reject_qty: 0, rework_qty: 3, rejection_reason: null, rework_reason: 'Burr' },
+        { id: 10, reject_qty: 0, rework_qty: 0, rejection_reason: 'nothing counted', rework_reason: null }
+      ] },
+      { rows: [
+        { kind: 'REJECT', reason: 'Hole oversize', n: 9 }, { kind: 'REJECT', reason: 'hole oversize', n: 2 },
+        { kind: 'REWORK', reason: 'Burr', n: 4 }, { kind: 'REJECT', reason: 'Not fit', n: 1 }
+      ] });
+    const result = await quality.getQualityDashboardService(BASE_ARGS);
+    expect(result.quality_lines).toEqual([
+      { kind: 'REJECT', qty: 2, reason: 'Hole oversize' },
+      { kind: 'REJECT', qty: 1, reason: 'Not fit' },
+      { kind: 'REWORK', qty: 3, reason: 'Burr' }
+    ]);
+    expect(result.production).toMatchObject({ reject: 3, rework: 3, accepted: 4 });
+    expect(result.quality_reasons).toEqual({ rejection: 'Hole oversize; Not fit', rework: 'Burr' });
+    expect(result.reason_suggestions).toEqual({ rejection: ['Hole oversize', 'Not fit'], rework: ['Burr'] });
+    const q = mockDb.calls().at(-1);
+    expect(q.params).toEqual([4]);
+    expect(q.text).toMatch(/JOIN machines m ON m\.id = q\.machine_id AND m\.company_id = \$1/);
   });
 
   test('TC-QS-03 accepted is clamped to 0 when reject+rework > produced', async () => {
@@ -139,7 +173,7 @@ describe('getQualityDashboardService', () => {
     const calls = mockDb.calls();
     const upsertCall = calls.find(c => c.text.includes('oee_shift_summary'));
     expect(upsertCall).toBeUndefined();
-    expect(calls).toHaveLength(4);
+    expect(calls).toHaveLength(5);
     expect(calls.every(c => /^\s*(SELECT|WITH)/.test(c.text))).toBe(true);
   });
 
@@ -198,140 +232,154 @@ const UPSERT_ARGS = {
   user_id: 1
 };
 
-function queueUpsert({ produced = 10, existingId = null } = {}) {
+const LINES_ARGS = {
+  company_id: 4, machine_id: 23, shift_id: 5, date: '2026-05-06', user_id: 1,
+  lines: [
+    { kind: 'REJECT', qty: 2, reason: 'Hole oversize' },
+    { kind: 'REJECT', qty: 1, reason: 'Not fit' },
+    { kind: 'REWORK', qty: 3, reason: 'Burr' }
+  ]
+};
+
+/** BEGIN, the machine lock, the shift's output, the saved lines, then the
+ *  writes and COMMIT (answered by the empty queue). */
+function queueUpsert({ produced = 10, existing = [] } = {}) {
   mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }], rowCount: 1 }); // BEGIN + authorized machine lock
-  // produced_qty validation query
-  mockDb.queueResponse({ rows: [{ produced }] });
-  // existing entry lookup
-  mockDb.queueResponse(existingId
-    ? { rows: [{ id: existingId }] }
-    : { rows: [] }
-  );
-  // INSERT or UPDATE
-  mockDb.queueResponse({ rows: [], rowCount: 1 });
-  mockDb.queueResponse({ rows: [] }); // COMMIT
+  mockDb.queueResponse({ rows: [{ produced }] });                          // produced_qty validation query
+  mockDb.queueResponse({ rows: existing });                                // the lines saved before
 }
+const saved = (id, reject, rework, rejection_reason = null, rework_reason = null) =>
+  ({ id, reject_qty: reject, rework_qty: rework, rejection_reason, rework_reason });
+const insertOf = () => mockDb.calls().find(c => c.text.includes('INSERT INTO quality_entries'));
+const deleteOf = () => mockDb.calls().find(c => c.text.includes('DELETE FROM quality_entries'));
+/** The inserted lines as [reject, rework, rejection reason, rework reason]. */
+const insertedLines = () => { const p = insertOf().params; return p[4].map((_, k) => [p[4][k], p[5][k], p[6][k], p[7][k]]); };
 
 describe('upsertQualityEntryService', () => {
 
-  test('saves independently trimmed reasons with a new quality total', async () => {
+  test('each reason is saved as a line of its own, for this machine, shift, date and person', async () => {
     queueUpsert();
-    await quality.upsertQualityEntryService({ ...UPSERT_ARGS, rejection_reason: '  Dimension failure  ', rework_reason: 'Deburr' });
-    const call = mockDb.calls().find(c => c.text.includes('INSERT INTO quality_entries'));
-    expect(call.params.slice(-2)).toEqual(['Dimension failure', 'Deburr']);
+    const result = await quality.upsertQualityEntryService(LINES_ARGS);
+    expect(insertedLines()).toEqual([[2, 0, 'Hole oversize', null], [1, 0, 'Not fit', null], [0, 3, null, 'Burr']]);
+    expect(insertOf().params.slice(0, 4)).toEqual([23, 5, '2026-05-06', 1]);
+    expect(deleteOf()).toBeUndefined();
+    expect(result).toEqual({ action: 'created', reject: 3, rework: 3, lines: 3 });
   });
 
-  test('an older client omitting reasons preserves them, while blank explicitly clears a reason', async () => {
-    queueUpsert({ existingId: 55 });
-    await quality.upsertQualityEntryService({ ...UPSERT_ARGS, rejection_reason: '   ' });
-    const call = mockDb.calls().find(c => c.text.includes('UPDATE quality_entries'));
-    expect(call.text).toMatch(/CASE WHEN \$8::boolean THEN \$6 ELSE rejection_reason END/);
-    expect(call.params.slice(-4)).toEqual([null, null, true, false]);
+  test('a save replaces the lines saved before — what the dialog shows is what is kept', async () => {
+    queueUpsert({ existing: [saved(55, 2, 1, 'Old', 'Old rework'), saved(56, 4, 0, 'Legacy duplicate')] });
+    const result = await quality.upsertQualityEntryService(LINES_ARGS);
+    expect(deleteOf().params).toEqual([[55, 56]]);
+    expect(mockDb.calls().findIndex(c => c === deleteOf())).toBeLessThan(mockDb.calls().findIndex(c => c === insertOf()));
+    expect(result.action).toBe('updated');
+    expect(mockDb.calls().at(-1).text).toBe('COMMIT');
   });
 
-  test.each([['rejection_reason', 'x'.repeat(501)], ['rework_reason', { name: 'Invalid' }], ['rejection_reason', 'null\u0000byte']])('rejects malformed %s before connecting', async (field, value) => {
-    await expect(quality.upsertQualityEntryService({ ...UPSERT_ARGS, [field]: value })).rejects.toMatchObject({ status: 400 });
+  test('the saved lines are read under lock, by the shift date', async () => {
+    queueUpsert();
+    await quality.upsertQualityEntryService(LINES_ARGS);
+    const lookup = mockDb.calls().find(c => /SELECT id, reject_qty/.test(c.text));
+    expect(lookup.text).toMatch(/COALESCE\(shift_date, \(created_at AT TIME ZONE 'Asia\/Kolkata'\)::date\) = \$3::date/);
+    expect(lookup.text).toMatch(/FOR UPDATE/);
+    expect(lookup.params).toEqual([23, 5, '2026-05-06']);
+  });
+
+  test('the same reason typed twice is one line with both quantities', async () => {
+    queueUpsert();
+    await quality.upsertQualityEntryService({ ...LINES_ARGS, lines: [
+      { kind: 'REJECT', qty: 2, reason: 'Hole oversize' }, { kind: 'REJECT', qty: '1', reason: ' hole  OVERSIZE ' },
+      { kind: 'rework', qty: 1, reason: 'Hole oversize' }, { kind: 'REJECT', qty: 1 }
+    ] });
+    expect(insertedLines()).toEqual([[3, 0, 'Hole oversize', null], [0, 1, null, 'Hole oversize'], [1, 0, null, null]]);
+  });
+
+  test('no lines clears the shift: the saved ones are removed, nothing inserted', async () => {
+    queueUpsert({ existing: [saved(55, 2, 0, 'Old')] });
+    const result = await quality.upsertQualityEntryService({ ...LINES_ARGS, lines: [] });
+    expect(deleteOf().params).toEqual([[55]]);
+    expect(insertOf()).toBeUndefined();
+    expect(result).toEqual({ action: 'updated', reject: 0, rework: 0, lines: 0 });
+  });
+
+  test('the lines together may not exceed the parts made', async () => {
+    queueUpsert({ produced: 5 });
+    await expect(quality.upsertQualityEntryService(LINES_ARGS))
+      .rejects.toMatchObject({ status: 422, message: 'Reject (3) + Rework (3) cannot exceed produced quantity (5)' });
+    expect(deleteOf()).toBeUndefined();
+    expect(mockDb.calls().at(-1).text).toBe('ROLLBACK');
+  });
+
+  test.each([
+    ['not a list', 'x', /must be a list/],
+    ['an unknown type', [{ kind: 'SCRAP', qty: 1 }], /REJECT or REWORK/],
+    ['a quantity of 0', [{ kind: 'REJECT', qty: 0, reason: 'x' }], /1 or more/],
+    ['a part of a part', [{ kind: 'REJECT', qty: 1.5 }], /whole number/],
+    ['a reason too long', [{ kind: 'REWORK', qty: 1, reason: 'x'.repeat(501) }], /500 characters/],
+    ['a reason that is not text', [{ kind: 'REWORK', qty: 1, reason: { a: 1 } }], /500 characters/],
+    ['a line that is not an object', [7], /type, a quantity and a reason/],
+    ['too many lines of one kind', Array.from({ length: 31 }, () => ({ kind: 'REJECT', qty: 1 })), /At most 30 reject/]
+  ])('%s is refused before connecting', async (_name, lines, message) => {
+    await expect(quality.upsertQualityEntryService({ ...LINES_ARGS, lines })).rejects.toMatchObject({ status: 400, message: expect.stringMatching(message) });
     expect(mockDb.connect).not.toHaveBeenCalled();
   });
 
-  test('TC-QU-01 creates new entry when none exists', async () => {
-    queueUpsert({ existingId: null });
-
-    await quality.upsertQualityEntryService(UPSERT_ARGS);
-
-    const calls = mockDb.calls();
-    const insertCall = calls.find(c => c.text.includes('INSERT INTO quality_entries'));
-    expect(insertCall).toBeDefined();
-  });
-
-  test('TC-QU-02 updates existing entry when found for same machine+shift+date', async () => {
-    queueUpsert({ existingId: 55 });
-
-    await quality.upsertQualityEntryService(UPSERT_ARGS);
-
-    const calls = mockDb.calls();
-    const updateCall = calls.find(c =>
-      c.text.includes('UPDATE quality_entries') && c.text.includes('reject_qty')
-    );
-    expect(updateCall).toBeDefined();
-    expect(updateCall.params).toContain(55);  // id is used in WHERE
-  });
-
-  test('TC-QU-03 stores shift_date on INSERT', async () => {
-    queueUpsert({ existingId: null });
-
-    await quality.upsertQualityEntryService(UPSERT_ARGS);
-
-    const calls = mockDb.calls();
-    const insertCall = calls.find(c => c.text.includes('INSERT INTO quality_entries'));
-    expect(insertCall.text).toMatch(/shift_date/);
-    expect(insertCall.params).toContain('2026-05-06');
-  });
-
-  test('TC-QU-04 updates shift_date on UPDATE', async () => {
-    queueUpsert({ existingId: 55 });
-
-    await quality.upsertQualityEntryService(UPSERT_ARGS);
-
-    const calls = mockDb.calls();
-    const updateCall = calls.find(c =>
-      c.text.includes('UPDATE quality_entries')
-    );
-    expect(updateCall.text).toMatch(/shift_date/);
-    expect(updateCall.params).toContain('2026-05-06');
-  });
-
-  test('TC-QU-05 422 when reject+rework exceeds produced_qty', async () => {
-    // produced = 5, reject = 4, rework = 3 → total 7 > 5
-    mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }], rowCount: 1 }, { rows: [{ produced: 5 }] });
-
-    await expect(
-      quality.upsertQualityEntryService({ ...UPSERT_ARGS, reject_qty: 4, rework_qty: 3 })
-    ).rejects.toMatchObject({ status: 422, message: expect.stringMatching(/exceed/i) });
-  });
-
-  test('TC-QU-06 skips produce validation when produced = 0', async () => {
-    // produced = 0 → no validation error even if reject_qty > 0
-    queueUpsert({ produced: 0, existingId: null });
-
-    const result = await quality.upsertQualityEntryService(UPSERT_ARGS);
-    expect(result.action).toBe('created');
-  });
-
-  test('TC-QU-07 returns { action: "created" } on insert', async () => {
-    queueUpsert({ existingId: null });
-
-    const result = await quality.upsertQualityEntryService(UPSERT_ARGS);
-    expect(result).toEqual({ action: 'created' });
-  });
-
-  test('TC-QU-08 returns { action: "updated" } on update', async () => {
-    queueUpsert({ existingId: 55 });
-
-    const result = await quality.upsertQualityEntryService(UPSERT_ARGS);
-    expect(result).toEqual({ action: 'updated' });
-  });
-
-  test('TC-QU-09 reject_qty = 0, rework_qty = 0 is valid (reset entry)', async () => {
-    queueUpsert({ produced: 10, existingId: 55 });
-
-    const result = await quality.upsertQualityEntryService({
-      ...UPSERT_ARGS, reject_qty: 0, rework_qty: 0
+  describe('an older client sending one total of each', () => {
+    test('saves independently trimmed reasons as up to two lines', async () => {
+      queueUpsert();
+      await quality.upsertQualityEntryService({ ...UPSERT_ARGS, rework_qty: 1, rejection_reason: '  Dimension failure  ', rework_reason: 'Deburr' });
+      expect(insertedLines()).toEqual([[2, 0, 'Dimension failure', null], [0, 1, null, 'Deburr']]);
     });
-    expect(result.action).toBe('updated');
+
+    test('a reason left out keeps the saved lines when the total is unchanged', async () => {
+      queueUpsert({ existing: [saved(55, 1, 0, 'Hole oversize'), saved(56, 1, 0, 'Not fit')] });
+      await quality.upsertQualityEntryService(UPSERT_ARGS);             // reject 2, no reasons sent
+      expect(insertedLines()).toEqual([[1, 0, 'Hole oversize', null], [1, 0, 'Not fit', null]]);
+    });
+
+    test('a reason left out with a new total keeps the saved reasons together', async () => {
+      queueUpsert({ existing: [saved(55, 1, 0, 'Hole oversize'), saved(56, 1, 0, 'Not fit')] });
+      await quality.upsertQualityEntryService({ ...UPSERT_ARGS, reject_qty: 5 });
+      expect(insertedLines()).toEqual([[5, 0, 'Hole oversize; Not fit', null]]);
+    });
+
+    test('a blank reason clears it', async () => {
+      queueUpsert({ existing: [saved(55, 2, 0, 'Old')] });
+      await quality.upsertQualityEntryService({ ...UPSERT_ARGS, rejection_reason: '   ' });
+      expect(insertedLines()).toEqual([[2, 0, null, null]]);
+    });
+
+    test.each([['rejection_reason', 'x'.repeat(501)], ['rework_reason', { name: 'Invalid' }], ['rejection_reason', 'null\u0000byte']])('rejects malformed %s before connecting', async (field, value) => {
+      await expect(quality.upsertQualityEntryService({ ...UPSERT_ARGS, [field]: value })).rejects.toMatchObject({ status: 400 });
+      expect(mockDb.connect).not.toHaveBeenCalled();
+    });
+
+    test('TC-QU-05 422 when reject+rework exceeds produced_qty', async () => {
+      // produced = 5, reject = 4, rework = 3 → total 7 > 5
+      mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }], rowCount: 1 }, { rows: [{ produced: 5 }] });
+      await expect(
+        quality.upsertQualityEntryService({ ...UPSERT_ARGS, reject_qty: 4, rework_qty: 3 })
+      ).rejects.toMatchObject({ status: 422, message: expect.stringMatching(/exceed/i) });
+    });
+
+    test('TC-QU-06 skips produce validation when produced = 0', async () => {
+      queueUpsert({ produced: 0 });
+      const result = await quality.upsertQualityEntryService(UPSERT_ARGS);
+      expect(result.action).toBe('created');
+    });
+
+    test('TC-QU-09 reject_qty = 0, rework_qty = 0 clears the shift', async () => {
+      queueUpsert({ produced: 10, existing: [saved(55, 2, 0)] });
+      const result = await quality.upsertQualityEntryService({ ...UPSERT_ARGS, reject_qty: 0, rework_qty: 0 });
+      expect(result.action).toBe('updated');
+      expect(insertOf()).toBeUndefined();
+    });
   });
 
-  test('TC-QU-10 lookup uses COALESCE(shift_date, created_at::date)', async () => {
-    queueUpsert({ existingId: null });
-
-    await quality.upsertQualityEntryService(UPSERT_ARGS);
-
-    const calls = mockDb.calls();
-    const lookupCall = calls.find(c =>
-      c.text.includes('quality_entries') && c.text.includes('SELECT id')
-    );
-    expect(lookupCall).toBeDefined();
-    expect(lookupCall.text).toMatch(/COALESCE\(shift_date/i);
+  test('TC-QU-03 stores shift_date on every line', async () => {
+    queueUpsert();
+    await quality.upsertQualityEntryService(LINES_ARGS);
+    expect(insertOf().text).toMatch(/shift_date/);
+    expect(insertOf().params).toContain('2026-05-06');
   });
 
   test('first saves hold the authorized machine lock until commit', async () => {
@@ -345,17 +393,10 @@ describe('upsertQualityEntryService', () => {
     expect((await mockDb.connect.mock.results[0].value).release).toHaveBeenCalledTimes(1);
   });
 
-  test('legacy duplicate totals refuse the edit and preserve both rows', async () => {
-    mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }] }, { rows: [{ produced: 10 }] }, { rows: [{ id: 55 }, { id: 56 }] });
-    await expect(quality.upsertQualityEntryService(UPSERT_ARGS)).rejects.toMatchObject({ status: 409, code: 'QUALITY_TOTALS_AMBIGUOUS' });
-    expect(mockDb.calls().some(call=>/INSERT INTO quality_entries|UPDATE quality_entries/.test(call.text))).toBe(false);
-    expect(mockDb.calls().at(-1).text).toBe('ROLLBACK');
-    expect((await mockDb.connect.mock.results[0].value).release).toHaveBeenCalledTimes(1);
-  });
-
-  test('an insert failure rolls back and releases the checked-out client', async () => {
-    mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }] }, { rows: [{ produced: 10 }] }, { rows: [] }, new Error('injected write failure'));
-    await expect(quality.upsertQualityEntryService(UPSERT_ARGS)).rejects.toThrow('injected write failure');
+  test('an insert failure rolls back and releases the checked-out client — the old lines stay', async () => {
+    mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }] }, { rows: [{ produced: 10 }] }, { rows: [saved(55, 1, 0)] },
+      { rows: [], rowCount: 1 }, new Error('injected write failure'));
+    await expect(quality.upsertQualityEntryService(LINES_ARGS)).rejects.toThrow('injected write failure');
     expect(mockDb.calls().at(-1).text).toBe('ROLLBACK');
     expect((await mockDb.connect.mock.results[0].value).release).toHaveBeenCalledTimes(1);
   });

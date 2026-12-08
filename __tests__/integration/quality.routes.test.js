@@ -27,6 +27,7 @@
  *    TC-QE-09  401 when no auth token
  *    TC-QE-10  negative reject_qty rejected by validate middleware
  *    TC-QE-13  403 when the company has not been granted quality edit
+ *    reason lines (8 Dec 2026): each reason with its own quantity
  */
 
 jest.mock('../../src/db', () => require('../helpers/mockDb').mockDb);
@@ -80,16 +81,17 @@ function queueDashboard({ produced = 10, runSec = 1800, reject = 0, rework = 0 }
     { rows: [MACHINE_ROW] },
     { rows: [SHIFT_ROW] },
     { rows: [{ hour_start: '2026-05-06T02:30:00Z', produced_qty: produced, run_seconds: runSec, idle_seconds: 0, cycle_time_seconds: 60, planned_seconds: 3600 }] },
-    { rows: [{ reject, rework }] }
+    { rows: [{ id: 1, reject_qty: reject, rework_qty: rework }] },
+    { rows: [] }                                               // reasons used lately
   );
 }
 
+/** BEGIN, the machine lock, the shift's output and the lines saved before;
+ *  the writes and COMMIT are answered by the empty queue. */
 function queueUpsert({ produced = 10, existingId = null } = {}) {
   mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }], rowCount: 1 }); // BEGIN + authorized machine lock
   mockDb.queueResponse({ rows: [{ produced }] });
-  mockDb.queueResponse(existingId ? { rows: [{ id: existingId }] } : { rows: [] });
-  mockDb.queueResponse({ rows: [], rowCount: 1 });
-  mockDb.queueResponse({ rows: [] }); // COMMIT
+  mockDb.queueResponse(existingId ? { rows: [{ id: existingId, reject_qty: 1, rework_qty: 0 }] } : { rows: [] });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -266,11 +268,11 @@ describe('POST /api/quality/entry', () => {
       .send({ machine_id: 23, shift_id: 5, date: '2026-05-06', rework_qty: 1 });
 
     expect(res.status).toBe(200);
-    // reject_qty defaults to 0 — verify the INSERT uses 0
+    // reject_qty defaults to 0 — only the rework line is saved
     const calls = mockDb.calls();
     const insertCall = calls.find(c => c.text.includes('INSERT INTO quality_entries'));
     expect(insertCall).toBeDefined();
-    expect(insertCall.params).toContain(0); // reject_qty = 0
+    expect(insertCall.params.slice(4, 6)).toEqual([[0], [1]]);
   });
 
   test('TC-QE-08 rework_qty defaults to 0 when not sent', async () => {
@@ -284,7 +286,7 @@ describe('POST /api/quality/entry', () => {
     const calls = mockDb.calls();
     const insertCall = calls.find(c => c.text.includes('INSERT INTO quality_entries'));
     expect(insertCall).toBeDefined();
-    expect(insertCall.params).toContain(0); // rework_qty = 0
+    expect(insertCall.params.slice(4, 6)).toEqual([[1], [0]]);
   });
 
   test('TC-QE-09 401 when no auth token', async () => {
@@ -334,13 +336,29 @@ describe('POST /api/quality/entry', () => {
     expect(mockDb.calls().some(c => /quality_entries/.test(c.text))).toBe(false);
   });
 
-  test('duplicate legacy totals return a clear 409 and leave both rows untouched', async () => {
-    mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }] }, { rows: [{ produced: 10 }] }, { rows: [{ id: 1 }, { id: 2 }] });
-    const res=await request(makeApp()).post('/api/quality/entry').send(VALID_BODY);
-    expect(res.status).toBe(409);
-    expect(res.body.message).toMatch(/administrator must review/i);
-    expect(mockDb.calls().some(call=>/INSERT INTO quality_entries|UPDATE quality_entries/.test(call.text))).toBe(false);
-    expect(mockDb.calls().at(-1).text).toBe('ROLLBACK');
+  test('reason lines, each with its own quantity, replace the rows saved before', async () => {
+    mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }] }, { rows: [{ produced: 10 }] },
+      { rows: [{ id: 1, reject_qty: 4, rework_qty: 0 }, { id: 2, reject_qty: 1, rework_qty: 0 }] });
+    const res = await request(makeApp()).post('/api/quality/entry').send({
+      machine_id: 23, shift_id: 5, date: '2026-05-06',
+      lines: [{ kind: 'REJECT', qty: 2, reason: 'Hole oversize' }, { kind: 'REJECT', qty: 1, reason: 'Not fit' }, { kind: 'REWORK', qty: 1, reason: 'Burr' }]
+    });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ success: true, action: 'updated', reject: 3, rework: 1, lines: 3 });
+    expect(mockDb.calls().find(c => /DELETE FROM quality_entries/.test(c.text)).params).toEqual([[1, 2]]);
+    expect(mockDb.calls().find(c => /INSERT INTO quality_entries/.test(c.text)).params.slice(4))
+      .toEqual([[2, 1, 0], [0, 0, 1], ['Hole oversize', 'Not fit', null], [null, null, 'Burr']]);
+    expect(mockDb.calls().at(-1).text).toBe('COMMIT');
+  });
+
+  test.each([
+    [{ lines: 'two rejects' }, /must be an array/],
+    [{ lines: [{ kind: 'REJECT', qty: 0 }] }, /1 or more/]
+  ])('bad reason lines are a 400 with the reason: %j', async (extra, message) => {
+    const res = await request(makeApp()).post('/api/quality/entry').send({ machine_id: 23, shift_id: 5, date: '2026-05-06', ...extra });
+    expect(res.status).toBe(400);
+    expect(JSON.stringify(res.body)).toMatch(message);
+    expect(mockDb.connect).not.toHaveBeenCalled();
   });
 
   test('an impossible calendar date is a 400 before opening a transaction', async () => {

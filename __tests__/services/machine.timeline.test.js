@@ -277,3 +277,147 @@ describe('joining repeated bookings', () => {
       .toEqual([r(t0, t0 + 30 * MIN, { open: true })]);
   });
 });
+
+/*
+ * The jobs that ran and the parts each made (8 Dec 2026): a machine can run
+ * two or three components in a shift, one after another.
+ */
+describe('jobs on the timeline', () => {
+  const NOW = T('11:00');
+  const shiftRow = { id: 5, shift_code: 'Shift 1', shift_name: 'Morning', start_time: '08:00:00', end_time: '20:00:00', break_minutes: 60 };
+  const job = (id, from, to, extra = {}) => ({ id, from_ms: String(from), to_ms: to === null ? null : String(to), is_active: to === null,
+    part_name: `Part ${id}`, part_number: `P-${id}`, operation_number: '10', standard_seconds: 90, ...extra });
+
+  function given({ changes = [{ t: String(T('08:00')), st: 'RUNNING', prev_t: null }], jobs = [], hours = [] } = {}) {
+    mockDb.queueResponse({ rows: [{ id: 25 }] }, { rows: [shiftRow] },
+      { rows: changes }, { rows: [{ last: String(NOW - 5 * S) }] }, { rows: [] }, { rows: [] },
+      { rows: jobs }, { rows: hours });
+  }
+
+  test('each job is placed on the shift with the parts it made; the totals add up', async () => {
+    given({
+      jobs: [job(7, T('06:00'), T('09:30')), job(8, T('09:30'), null, { standard_seconds: 120 })],
+      hours: [{ h: String(T('08:00')), produced: 40 }, { h: String(T('09:00')), produced: 30 }, { h: String(T('10:00')), produced: 25 }]
+    });
+    const d = await tl.machineTimeline(25, 4, NOW);
+    expect(d.jobs.map(j => [j.id, j.from, j.to, j.open, j.parts])).toEqual([
+      [7, T('08:00'), T('09:30'), false, 55],
+      [8, T('09:30'), NOW, true, 40]
+    ]);
+    expect(d.totals.parts).toBe(95);
+    expect(d.totals.parts_without_job).toBe(0);
+    expect(d.window).toEqual({ kind: 'shift', date: '2026-09-24', start: T('08:00'), end: T('20:00') });
+  });
+
+  test('reads this shift\'s output and this company\'s jobs, nothing else', async () => {
+    given();
+    await tl.machineTimeline(25, 4, NOW);
+    const hours = mockDb.calls().find(c => /FROM production_hourly/.test(c.text));
+    expect(hours.params).toEqual([4, 25, new Date(T('08:00')), new Date(NOW), 5]);
+    expect(hours.text).toMatch(/AND shift_id = \$5/);
+    const jobs = mockDb.calls().find(c => /FROM machine_current_job/.test(c.text));
+    expect(jobs.params).toEqual([4, 25, new Date(T('08:00')), new Date(NOW)]);
+  });
+
+  test('parts made with no job set are counted apart', async () => {
+    given({ hours: [{ h: String(T('08:00')), produced: 12 }] });
+    const d = await tl.machineTimeline(25, 4, NOW);
+    expect(d.jobs).toEqual([]);
+    expect(d.totals).toMatchObject({ parts: 12, parts_without_job: 12 });
+  });
+});
+
+/*
+ * The same bar on the Charts page for any shift on any date, or the whole
+ * production day (8 Dec 2026).
+ */
+describe('historyTimeline', () => {
+  const morning = { id: 5, shift_code: 'S1', shift_name: 'Morning', start_time: '08:00:00', end_time: '20:00:00', break_minutes: 60 };
+  const night = { id: 6, shift_code: 'S2', shift_name: '', start_time: '20:00:00', end_time: '08:00:00', break_minutes: 30 };
+  const AFTER = T('12:00', '2026-09-26');
+
+  function given({ machine = [{ id: 25 }], shifts = [morning, night], breaks = [], changes = [], hours = [] } = {}) {
+    mockDb.queueResponse({ rows: machine }, { rows: shifts },
+      { rows: changes }, { rows: [{ last: null }] }, { rows: breaks }, { rows: [] }, { rows: [] }, { rows: hours });
+  }
+
+  test('one shift as it ran on the date: an overnight one into the next morning', async () => {
+    given({ shifts: [night] });
+    const d = await tl.historyTimeline({ machineId: 25, companyId: 4, date: '2026-09-24', shiftId: '6', nowMs: AFTER });
+    expect(d.window).toEqual({ kind: 'shift', date: '2026-09-24', start: T('20:00'), end: T('08:00', '2026-09-25') });
+    expect(d.shift).toMatchObject({ id: 6, code: 'S2', name: 'S2' });
+    expect(d).toMatchObject({ live: false, upcoming: false });
+    expect(d.segments).toEqual([{ state: 'OFF', from: T('20:00'), to: T('08:00', '2026-09-25') }]);
+    const q = mockDb.calls()[1];
+    expect(q.params).toEqual([6, 4]);
+    expect(q.text).toMatch(/WHERE id = \$1 AND company_id = \$2/);
+    expect(mockDb.calls().find(c => /FROM production_hourly/.test(c.text)).params.at(-1)).toBe(6);
+  });
+
+  test('no shift: the production day from the first shift\'s start to the last one\'s end, each shift\'s breaks on it', async () => {
+    given({
+      breaks: [
+        { shift_id: 5, break_name: 'Lunch', start_time: '13:00', end_time: '13:30' },
+        { shift_id: 6, break_name: 'Dinner', start_time: '00:30', end_time: '01:00' }
+      ]
+    });
+    const d = await tl.historyTimeline({ machineId: 25, companyId: 4, date: '2026-09-24', nowMs: AFTER });
+    expect(d.window).toEqual({ kind: 'day', date: '2026-09-24', start: T('08:00'), end: T('08:00', '2026-09-25') });
+    expect(d.shift).toBeNull();
+    expect(d.shifts.map(s => [s.name, s.start, s.end])).toEqual([
+      ['Morning', T('08:00'), T('20:00')], ['S2', T('20:00'), T('08:00', '2026-09-25')]
+    ]);
+    expect(d.breaks).toEqual([
+      { name: 'Lunch', from: T('13:00'), to: T('13:30') },
+      { name: 'Dinner', from: T('00:30', '2026-09-25'), to: T('01:00', '2026-09-25') }
+    ]);
+    expect(d.totals.breaks).toBe(60 * MIN);
+    const breaks = mockDb.calls().find(c => /FROM shift_breaks/.test(c.text));
+    expect(breaks.params).toEqual([[5, 6], 4]);
+    const hours = mockDb.calls().find(c => /FROM production_hourly/.test(c.text));
+    expect(hours.text).not.toMatch(/shift_id/);
+    expect(mockDb.calls()[1].text).toMatch(/is_active = true/);
+  });
+
+  test('with no shifts set up, the calendar day in plant time', async () => {
+    given({ shifts: [] });
+    const d = await tl.historyTimeline({ machineId: 25, companyId: 4, date: '2026-09-24', nowMs: AFTER });
+    expect(d.window).toEqual({ kind: 'day', date: '2026-09-24', start: T('00:00'), end: T('00:00', '2026-09-25') });
+  });
+
+  test('a shift running now is drawn up to now and marked live', async () => {
+    given({ shifts: [morning], changes: [{ t: String(T('08:00')), st: 'RUNNING', prev_t: null }] });
+    const d = await tl.historyTimeline({ machineId: 25, companyId: 4, date: '2026-09-24', shiftId: 5, nowMs: T('10:00') });
+    expect(d.live).toBe(true);
+    expect(d.totals.elapsed).toBe(2 * 60 * MIN);
+  });
+
+  test('a shift not started yet reads no samples and says so', async () => {
+    mockDb.queueResponse({ rows: [{ id: 25 }] }, { rows: [morning] });
+    const d = await tl.historyTimeline({ machineId: 25, companyId: 4, date: '2026-09-25', shiftId: 5, nowMs: T('10:00') });
+    expect(d).toMatchObject({ upcoming: true, live: false, segments: [], jobs: [], totals: null });
+    expect(mockDb.calls()).toHaveLength(2);
+  });
+
+  test('another company\'s machine is not found, and nothing else is read', async () => {
+    mockDb.queueResponse({ rows: [] });
+    expect(await tl.historyTimeline({ machineId: 25, companyId: 99, date: '2026-09-24', nowMs: AFTER })).toBeNull();
+    expect(mockDb.calls()).toHaveLength(1);
+  });
+
+  test('another company\'s shift is a 404', async () => {
+    mockDb.queueResponse({ rows: [{ id: 25 }] }, { rows: [] });
+    await expect(tl.historyTimeline({ machineId: 25, companyId: 4, date: '2026-09-24', shiftId: 77, nowMs: AFTER }))
+      .rejects.toMatchObject({ status: 404, message: 'Shift not found' });
+  });
+
+  test.each([
+    [{ machineId: 'x', date: '2026-09-24' }, /machine_id/],
+    [{ machineId: 25, date: '2026-02-31' }, /not a valid date/],
+    [{ machineId: 25, date: '24/09/2026' }, /YYYY-MM-DD/],
+    [{ machineId: 25, date: '2026-09-24', shiftId: '-1' }, /shift_id/]
+  ])('a bad request is a 400 before any query: %j', async (args, message) => {
+    await expect(tl.historyTimeline({ companyId: 4, nowMs: AFTER, ...args })).rejects.toMatchObject({ status: 400, message: expect.stringMatching(message) });
+    expect(mockDb.calls()).toHaveLength(0);
+  });
+});

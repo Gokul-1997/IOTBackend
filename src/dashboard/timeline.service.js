@@ -18,10 +18,16 @@
  * 2026): a reason the operator entered on the controller (migration 068
  * records it as a downtime event) used to appear on the page's banner and
  * the Downtime page, but never on this bar.
+ *
+ * So do the jobs that ran, with the parts each made (8 Dec 2026): a machine
+ * can run two or three components in a day, one after another. And the same
+ * bar is drawn for any past shift, or a whole day, on the Charts page.
  */
 const db = require('../db');
 const { plantSql, sharedEntityPlantSql } = require('../lib/read-scope');
 const { shiftLabel } = require('../lib/shift-label');
+const { parseDate } = require('./window');
+const { jobRuns, jobParts } = require('./job-runs');
 
 const GAP_MS   = 60 * 1000;
 const IST_MS   = 330 * 60 * 1000;
@@ -48,6 +54,10 @@ async function currentShift(companyId) {
   return rows[0] || null;
 }
 
+/** Minutes from the shift's start to its end; a shift that ends at the time
+ *  it starts runs a whole day. */
+const shiftMinutes = shift => ((hm(shift.end_time) - hm(shift.start_time) + DAY_MIN) % DAY_MIN) || DAY_MIN;
+
 /** This instance of the shift, in epoch ms. A night shift that began
  *  yesterday evening started yesterday. Plant time throughout, whatever
  *  zone the server runs in. */
@@ -56,29 +66,40 @@ function shiftWindow(shift, nowMs) {
   const crossesMidnight = shift.start_time > shift.end_time;
   const beganYesterday = crossesMidnight && istTime(nowMs) < String(shift.start_time);
   const startDate = beganYesterday ? istDate(nowMs - DAY_MIN * 60000) : today;
-  const start = atIST(startDate, shift.start_time);
-  const length = ((hm(shift.end_time) - hm(shift.start_time) + DAY_MIN) % DAY_MIN) || DAY_MIN;
-  return { start, end: start + length * 60000 };
+  return shiftOn(shift, startDate);
 }
 
-/** Break windows placed on this instance of the shift. Empty until
- *  migration 028 exists; `configured` says which. */
-async function breaksFor(shift, companyId, start) {
+/** The instance of the shift that starts on `date` — the date every report
+ *  files a shift under, an overnight shift included. */
+function shiftOn(shift, date) {
+  const start = atIST(date, shift.start_time);
+  return { start, end: start + shiftMinutes(shift) * 60000 };
+}
+
+/** The break rows of these shifts. None until migration 028 exists;
+ *  `configured` says which. */
+async function breakRows(shiftIds, companyId) {
   try {
     const { rows } = await db.query(
-      `SELECT break_name, to_char(start_time, 'HH24:MI') AS start_time, to_char(end_time, 'HH24:MI') AS end_time
-         FROM shift_breaks WHERE shift_id = $1 AND company_id = $2`, [shift.id, companyId]);
-    const s0 = hm(shift.start_time);
-    const list = rows.map(b => {
+      `SELECT shift_id, break_name, to_char(start_time, 'HH24:MI') AS start_time, to_char(end_time, 'HH24:MI') AS end_time
+         FROM shift_breaks WHERE shift_id = ANY($1::int[]) AND company_id = $2`, [shiftIds, companyId]);
+    return { configured: true, rows };
+  } catch (err) {
+    if (err.code === '42P01') return { configured: false, rows: [] };   // before 028
+    throw err;
+  }
+}
+
+/** A shift's breaks placed on one instance of it, starting at `start`. */
+function placeBreaks(shift, rows, start) {
+  const s0 = hm(shift.start_time);
+  return rows
+    .filter(b => b.shift_id === undefined || b.shift_id === null || Number(b.shift_id) === Number(shift.id))
+    .map(b => {
       const off = (hm(b.start_time) - s0 + DAY_MIN) % DAY_MIN;
       const dur = (hm(b.end_time) - hm(b.start_time) + DAY_MIN) % DAY_MIN;
       return { name: b.break_name, from: start + off * 60000, to: start + (off + dur) * 60000 };
-    }).sort((a, b) => a.from - b.from);
-    return { configured: true, list };
-  } catch (err) {
-    if (err.code === '42P01') return { configured: false, list: [] };   // before 028
-    throw err;
-  }
+    });
 }
 
 /**
@@ -202,21 +223,51 @@ function reasonTotals(segments, reasons, breaks) {
   return { reasons: [...byReason.values()].sort((a, b) => b.ms - a.ms), idle_without_reason: Math.max(0, unexplained) };
 }
 
-exports.machineTimeline = async (machineId, companyId, nowMs = Date.now()) => {
-  const id = Number(machineId);
-  if (!Number.isInteger(id) || id <= 0) throw httpError('machine_id must be a positive integer', 400);
+/** The hours' recorded output — the parts the jobs are credited with. */
+async function producedHours(machineId, companyId, start, upto, shiftId) {
+  const params = [companyId, machineId, new Date(start), new Date(upto)];
+  let shiftSql = '';
+  if (shiftId) { params.push(shiftId); shiftSql = 'AND shift_id = $5'; }
+  const { rows } = await db.query(`
+    SELECT (EXTRACT(EPOCH FROM hour_start) * 1000)::bigint AS h, SUM(produced_qty)::int AS produced
+      FROM production_hourly
+     WHERE company_id = $1 AND machine_id = $2
+       AND hour_start < $4 AND hour_start + INTERVAL '1 hour' > $3
+       ${shiftSql}
+     GROUP BY hour_start
+     ORDER BY hour_start`, params);
+  return rows.map(r => ({ start: Number(r.h), produced: Number(r.produced) || 0 }));
+}
 
-  const { rows: m } = await db.query(
+const httpId = (value, name) => {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n <= 0) throw httpError(`${name} must be a positive integer`, 400);
+  return n;
+};
+
+/** The machine, if this company (and the person's plant) can see it. */
+async function machineVisible(id, companyId) {
+  const { rows } = await db.query(
     `SELECT id FROM machines WHERE id = $1 AND company_id = $2${plantSql('id')}`, [id, companyId]);
-  if (!m.length) return null;
+  return rows.length > 0;
+}
 
-  const shift = await currentShift(companyId);
-  if (!shift) return { shift: null, now: nowMs, segments: [], breaks: [], breaks_configured: true, totals: null };
+const shiftOut = ({ shift, start, end }) => ({
+  // the name people know the shift by; the code only when no name was entered
+  id: shift.id, code: shift.shift_code, name: shiftLabel(shift),
+  start, end, break_minutes: shift.break_minutes
+});
 
-  const { start, end } = shiftWindow(shift, nowMs);
+/**
+ * The bar for one machine over [start, end), drawn up to now: its periods,
+ * the breaks of the shifts it covers, the reasons booked, the jobs that ran
+ * and what each made. `instances`: the shifts in the window, each placed
+ * ({ shift, start, end }); `shiftId` narrows the output read to one shift.
+ */
+async function draw(id, companyId, { start, end, nowMs, instances, shiftId }) {
   const upto = Math.min(nowMs, end);
 
-  const [changes, last, breaks, reasons] = await Promise.all([
+  const [changes, last, breakSet, reasons, jobs, hours] = await Promise.all([
     db.query(`
       WITH s AS (
         SELECT received_at AS t,
@@ -240,31 +291,105 @@ exports.machineTimeline = async (machineId, companyId, nowMs = Date.now()) => {
         FROM telemetry_raw
        WHERE machine_id = $1 AND received_at >= $2 AND received_at <= $3`,
       [id, new Date(start), new Date(upto)]),
-    breaksFor(shift, companyId, start),
-    reasonsFor(id, companyId, start, upto)
+    breakRows(instances.map(i => i.shift.id), companyId),
+    reasonsFor(id, companyId, start, upto),
+    jobRuns(id, companyId, start, upto),
+    producedHours(id, companyId, start, upto, shiftId)
   ]);
 
   const rows = changes.rows.map(r => ({ t: Number(r.t), st: r.st, prev_t: r.prev_t === null ? null : Number(r.prev_t) }));
   const segments = buildSegments(rows, Number(last.rows[0]?.last) || start, start, upto);
 
+  const breaks = instances
+    .flatMap(i => placeBreaks(i.shift, breakSet.rows, i.start))
+    .filter(b => b.to > start && b.from < end)
+    .sort((a, b) => a.from - b.from);
+
   const totals = { elapsed: upto - start, RUNNING: 0, IDLE: 0, ALARM: 0, OFF: 0, breaks: 0 };
   for (const s of segments) totals[s.state] += s.to - s.from;
-  for (const b of breaks.list) totals.breaks += overlap(b.from, b.to, start, upto);
-  const why = reasonTotals(segments, reasons, breaks.list);
+  for (const b of union(breaks)) totals.breaks += overlap(b.from, b.to, start, upto);
+  const why = reasonTotals(segments, reasons, breaks);
+  const made = jobParts(jobs, hours, segments, start, upto);
 
   return {
-    shift: {
-      // the name people know the shift by; the code only when no name was entered
-      id: shift.id, code: shift.shift_code, name: shiftLabel(shift),
-      start, end, break_minutes: shift.break_minutes
-    },
-    now: nowMs,
     segments,
-    breaks: breaks.list,
-    breaks_configured: breaks.configured,
+    breaks,
+    breaks_configured: breakSet.configured,
     reasons,
-    totals: { ...totals, reasons: why.reasons, idle_without_reason: why.idle_without_reason }
+    jobs: made.jobs,
+    totals: {
+      ...totals, reasons: why.reasons, idle_without_reason: why.idle_without_reason,
+      parts: made.total, parts_without_job: made.without_job
+    }
+  };
+}
+
+/** The machine page: the shift running now. */
+exports.machineTimeline = async (machineId, companyId, nowMs = Date.now()) => {
+  const id = httpId(machineId, 'machine_id');
+  if (!(await machineVisible(id, companyId))) return null;
+
+  const shift = await currentShift(companyId);
+  if (!shift) return { shift: null, now: nowMs, segments: [], breaks: [], breaks_configured: true, totals: null };
+
+  const instance = { shift, ...shiftWindow(shift, nowMs) };
+  const { start, end } = instance;
+  return {
+    shift: shiftOut(instance),
+    window: { kind: 'shift', date: istDate(start), start, end },
+    shifts: [shiftOut(instance)],
+    now: nowMs,
+    live: true,
+    upcoming: false,
+    ...(await draw(id, companyId, { start, end, nowMs, instances: [instance], shiftId: shift.id }))
   };
 };
 
-exports._internal = { buildSegments, shiftWindow, reasonTotals, union, joinRepeats };
+/**
+ * The Charts page: one shift as it ran on `date`, or — with no shift — the
+ * whole production day: from the first shift's start to the last one's end,
+ * the same day the hourly chart beside it counts (a night shift belongs to
+ * the date it started). With no shifts set up, the calendar day.
+ * A shift still running is drawn up to now; one not started yet is empty.
+ */
+exports.historyTimeline = async ({ machineId, companyId, date, shiftId, nowMs = Date.now() }) => {
+  const id = httpId(machineId, 'machine_id');
+  const day = parseDate(date);
+  const sid = shiftId === undefined || shiftId === null || shiftId === '' ? null : httpId(shiftId, 'shift_id');
+  if (!(await machineVisible(id, companyId))) return null;
+
+  let instances;
+  if (sid) {
+    const { rows } = await db.query(`
+      SELECT id, shift_code, shift_name, start_time, end_time, break_minutes
+        FROM shifts
+       WHERE id = $1 AND company_id = $2${sharedEntityPlantSql('shifts')}`, [sid, companyId]);
+    if (!rows.length) throw httpError('Shift not found', 404);
+    instances = [{ shift: rows[0], ...shiftOn(rows[0], day) }];
+  } else {
+    const { rows } = await db.query(`
+      SELECT id, shift_code, shift_name, start_time, end_time, break_minutes
+        FROM shifts
+       WHERE company_id = $1 AND is_active = true${sharedEntityPlantSql('shifts')}
+       ORDER BY start_time, id`, [companyId]);
+    instances = rows.map(shift => ({ shift, ...shiftOn(shift, day) }));
+  }
+
+  const start = instances.length ? Math.min(...instances.map(i => i.start)) : atIST(day, '00:00:00');
+  const end = instances.length ? Math.max(...instances.map(i => i.end)) : start + DAY_MIN * 60000;
+  const head = {
+    shift: sid ? shiftOut(instances[0]) : null,
+    window: { kind: sid ? 'shift' : 'day', date: day, start, end },
+    shifts: instances.sort((a, b) => a.start - b.start).map(shiftOut),
+    now: nowMs
+  };
+
+  if (nowMs <= start) {
+    return { ...head, live: false, upcoming: true, segments: [], breaks: [], breaks_configured: true,
+             reasons: [], jobs: [], totals: null };
+  }
+  return { ...head, live: nowMs < end, upcoming: false,
+           ...(await draw(id, companyId, { start, end, nowMs, instances, shiftId: sid })) };
+};
+
+exports._internal = { buildSegments, shiftWindow, shiftOn, placeBreaks, reasonTotals, union, joinRepeats };

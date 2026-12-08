@@ -42,6 +42,7 @@ The bell (top right) holds notifications; your name opens Profile, Settings and 
     id: 'quality', title: 'Entering rejected and rework parts',
     keywords: 'quality reject rejected rework scrap defect enter parts bad good',
     text: `- Analytics → Quality: choose the machine, shift and date, then enter the rejected and rework parts.
+- Each reason gets its own line with its own quantity (for example 2 rejected for "hole oversize" and 1 for "does not fit"); use "Add a reason" for another.
 - Rejected parts lower the quality part of OEE for that machine and shift.`
   },
   {

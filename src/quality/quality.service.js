@@ -29,6 +29,112 @@ function shiftPlannedSeconds(shift) {
 }
 
 // ─────────────────────────────────────────────────────────────
+// Reason lines (8 Dec 2026, the user: "2 rejected — hole was big, and 1 more
+// rejected — not fit"). A shift's rejects and rework are recorded as lines,
+// each a quantity with its own reason. Each line is a quality_entries row of
+// its own (reject_qty or rework_qty), so every report and OEE rollup that
+// sums the table counts them unchanged.
+// ─────────────────────────────────────────────────────────────
+const KINDS = { REJECT: { qty: 'reject_qty', reason: 'rejection_reason' }, REWORK: { qty: 'rework_qty', reason: 'rework_reason' } };
+const MAX_LINES_PER_KIND = 30;
+const MAX_LINE_QTY = 1000000;
+const SUGGESTION_DAYS = 180;
+const MAX_SUGGESTIONS = 25;
+
+const badRequest = message => Object.assign(new Error(message), { status: 400 });
+const cleanReason = value => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '') || null;
+const reasonKey = reason => (reason || '').toLocaleLowerCase('en-IN');
+
+/** The rows read back as lines: an older row holding both a reject and a
+ *  rework quantity becomes two. A quantity of 0 is no line. */
+function linesOf(rows) {
+  const out = [];
+  for (const row of rows) {
+    for (const [kind, col] of Object.entries(KINDS)) {
+      const qty = Number(row[col.qty]);
+      if (Number.isFinite(qty) && qty > 0) out.push({ kind, qty: Math.round(qty), reason: cleanReason(row[col.reason]) });
+    }
+  }
+  return out;
+}
+
+/** "Hole oversize; Not fit" — the distinct reasons of one kind. */
+function joinReasons(lines, kind) {
+  const seen = new Map();
+  for (const l of lines) if (l.kind === kind && l.reason && !seen.has(reasonKey(l.reason))) seen.set(reasonKey(l.reason), l.reason);
+  return seen.size ? [...seen.values()].join('; ') : null;
+}
+
+/** The same reason typed twice is one line with both quantities. */
+function mergeLines(lines) {
+  const out = [];
+  for (const l of lines) {
+    const same = out.find(o => o.kind === l.kind && reasonKey(o.reason) === reasonKey(l.reason));
+    if (same) same.qty += l.qty; else out.push({ ...l });
+  }
+  return out;
+}
+
+/** The lines as sent: an array of { kind: 'REJECT' | 'REWORK', qty, reason }. */
+function parseLines(value) {
+  if (!Array.isArray(value)) throw badRequest('Reason lines must be a list.');
+  const lines = value.map((line, k) => {
+    const at = `Line ${k + 1}`;
+    if (!line || typeof line !== 'object' || Array.isArray(line)) throw badRequest(`${at} must have a type, a quantity and a reason.`);
+    const kind = typeof line.kind === 'string' ? line.kind.toUpperCase() : '';
+    if (!KINDS[kind]) throw badRequest(`${at}: the type must be REJECT or REWORK.`);
+    const qty = typeof line.qty === 'string' && line.qty.trim() ? Number(line.qty) : line.qty;
+    if (!Number.isSafeInteger(qty) || qty < 1 || qty > MAX_LINE_QTY) throw badRequest(`${at}: the quantity must be a whole number of parts, 1 or more.`);
+    if (line.reason !== undefined && line.reason !== null
+        && (typeof line.reason !== 'string' || line.reason.length > 500 || line.reason.includes('\u0000'))) {
+      throw badRequest(`${at}: the reason must be text of at most 500 characters.`);
+    }
+    return { kind, qty, reason: cleanReason(line.reason) };
+  });
+  for (const kind of Object.keys(KINDS)) {
+    if (lines.filter(l => l.kind === kind).length > MAX_LINES_PER_KIND) {
+      throw badRequest(`At most ${MAX_LINES_PER_KIND} ${kind === 'REJECT' ? 'reject' : 'rework'} reasons can be saved for one shift.`);
+    }
+  }
+  return mergeLines(lines);
+}
+
+/** Reasons this company used in the last six months, most used first. */
+async function reasonSuggestions(companyId) {
+  const { rows } = await db.query(
+    `SELECT kind, reason, SUM(n)::int AS n, MAX(latest) AS latest FROM (
+       SELECT 'REJECT' AS kind, BTRIM(q.rejection_reason) AS reason, COUNT(*) AS n, MAX(q.id) AS latest
+         FROM quality_entries q
+         JOIN machines m ON m.id = q.machine_id AND m.company_id = $1
+        WHERE q.reject_qty > 0 AND NULLIF(BTRIM(q.rejection_reason), '') IS NOT NULL
+          AND q.shift_date >= (NOW() AT TIME ZONE 'Asia/Kolkata')::date - ${SUGGESTION_DAYS}${plantSql('q.machine_id')}
+        GROUP BY BTRIM(q.rejection_reason)
+       UNION ALL
+       SELECT 'REWORK', BTRIM(q.rework_reason), COUNT(*), MAX(q.id)
+         FROM quality_entries q
+         JOIN machines m ON m.id = q.machine_id AND m.company_id = $1
+        WHERE q.rework_qty > 0 AND NULLIF(BTRIM(q.rework_reason), '') IS NOT NULL
+          AND q.shift_date >= (NOW() AT TIME ZONE 'Asia/Kolkata')::date - ${SUGGESTION_DAYS}${plantSql('q.machine_id')}
+        GROUP BY BTRIM(q.rework_reason)
+     ) used
+     GROUP BY kind, reason
+     ORDER BY n DESC, latest DESC
+     LIMIT 200`,
+    [companyId]
+  );
+  const out = { rejection: [], rework: [] };
+  const seen = { rejection: new Set(), rework: new Set() };
+  for (const row of rows) {
+    const list = row.kind === 'REWORK' ? 'rework' : 'rejection';
+    const reason = cleanReason(row.reason);
+    if (!reason || seen[list].has(reasonKey(reason)) || out[list].length >= MAX_SUGGESTIONS) continue;
+    seen[list].add(reasonKey(reason));
+    out[list].push(reason);
+  }
+  return out;
+}
+
+// ─────────────────────────────────────────────────────────────
 // GET QUALITY DASHBOARD
 // ─────────────────────────────────────────────────────────────
 exports.getQualityDashboardService = async ({ company_id, machine_id, shift_id, date }) => {
@@ -84,22 +190,24 @@ exports.getQualityDashboardService = async ({ company_id, machine_id, shift_id, 
   const { rows: hourlyRows } = await db.query(historical.rowsSQL, [company_id, [Number(machine_id)], shift_id, date]);
   const produced = hourlyRows.reduce((sum, row) => sum + Number(row.produced_qty || 0), 0);
 
-  // 4. Quality entries (reject + rework)
+  // 4. Quality entries: one row per reason line (8 Dec 2026), or a single
+  //    older row carrying both quantities — every reader sums them.
   const { rows: qRows } = await db.query(
-    `SELECT
-       COALESCE(SUM(reject_qty), 0) AS reject,
-       COALESCE(SUM(rework_qty), 0) AS rework,
-       STRING_AGG(DISTINCT NULLIF(BTRIM(rejection_reason), ''), '; ') AS rejection_reason,
-       STRING_AGG(DISTINCT NULLIF(BTRIM(rework_reason), ''), '; ') AS rework_reason
+    `SELECT id, reject_qty, rework_qty, rejection_reason, rework_reason
      FROM quality_entries
      WHERE machine_id = $1
        AND shift_id   = $2
-       AND COALESCE(shift_date, (created_at AT TIME ZONE 'Asia/Kolkata')::date) = $3::date`,
+       AND COALESCE(shift_date, (created_at AT TIME ZONE 'Asia/Kolkata')::date) = $3::date
+     ORDER BY id`,
     [machine_id, shift_id, date]
   );
+  const lines = linesOf(qRows);
 
-  const reject   = Number(qRows[0].reject);
-  const rework   = Number(qRows[0].rework);
+  // 5. The reasons this company has used lately, to pick from when typing one
+  const suggestions = await reasonSuggestions(company_id);
+
+  const reject   = qRows.reduce((sum, row) => sum + Math.max(0, Number(row.reject_qty) || 0), 0);
+  const rework   = qRows.reduce((sum, row) => sum + Math.max(0, Number(row.rework_qty) || 0), 0);
   const accepted = Math.max(0, produced - reject - rework);
   const quality_percent = produced > 0
     ? +((accepted / produced) * 100).toFixed(2)
@@ -139,23 +247,33 @@ exports.getQualityDashboardService = async ({ company_id, machine_id, shift_id, 
       rework,
       quality_percent
     },
+    // every reason with its own quantity, in the order entered
+    quality_lines: lines,
+    // the same reasons as one line each, for screens that show a summary
     quality_reasons: {
-      rejection: qRows[0]?.rejection_reason || null,
-      rework: qRows[0]?.rework_reason || null
+      rejection: joinReasons(lines, 'REJECT'),
+      rework: joinReasons(lines, 'REWORK')
     },
+    reason_suggestions: suggestions,
     oee,
     hourly
   };
 };
 
 // ─────────────────────────────────────────────────────────────
-// UPSERT reject / rework for a machine + shift + date
+// SAVE the rejects and rework of a machine + shift + date
+//
+// The lines sent replace the ones saved: what the dialog shows is what is
+// kept. An older client still sends one total of each with one reason; that
+// is read as up to two lines, and a reason it leaves out keeps the reasons
+// already saved for those parts.
 // ─────────────────────────────────────────────────────────────
 exports.upsertQualityEntryService = async ({
   company_id,
   machine_id,
   shift_id,
   date,
+  lines,
   reject_qty,
   rework_qty,
   rejection_reason,
@@ -163,20 +281,28 @@ exports.upsertQualityEntryService = async ({
   user_id
 }) => {
   date = qualityDate(date);
-  reject_qty = Number(reject_qty);
-  rework_qty = Number(rework_qty);
-  if (![reject_qty, rework_qty].every(value => Number.isSafeInteger(value) && value >= 0)) {
-    throw Object.assign(new Error('Reject and rework quantities must be non-negative whole numbers.'), { status: 400 });
-  }
   const reason = (value, label) => {
-    if (value === undefined || value === null) return null;
+    if (value === undefined || value === null) return value;
     if (typeof value !== 'string' || value.length > 500 || value.includes('\u0000')) {
-      throw Object.assign(new Error(`${label} must be text of at most 500 characters.`), { status: 400 });
+      throw badRequest(`${label} must be text of at most 500 characters.`);
     }
-    return value.trim() || null;
+    return cleanReason(value);
   };
-  const rejectReason = reason(rejection_reason, 'Rejection reason');
-  const reworkReason = reason(rework_reason, 'Rework reason');
+  let sent = null;
+  let totals = null;
+  if (lines !== undefined) {
+    sent = parseLines(lines);
+  } else {
+    reject_qty = Number(reject_qty);
+    rework_qty = Number(rework_qty);
+    if (![reject_qty, rework_qty].every(value => Number.isSafeInteger(value) && value >= 0)) {
+      throw badRequest('Reject and rework quantities must be non-negative whole numbers.');
+    }
+    totals = {
+      REJECT: { qty: reject_qty, reason: reason(rejection_reason, 'Rejection reason') },
+      REWORK: { qty: rework_qty, reason: reason(rework_reason, 'Rework reason') }
+    };
+  }
   const client = await db.connect();
   try {
     await client.query('BEGIN');
@@ -206,49 +332,44 @@ exports.upsertQualityEntryService = async ({
       [machine_id, shift_id, date, company_id]
     );
     const produced = Number(prodRows[0]?.produced || 0);
-    if (produced > 0 && (reject_qty + rework_qty) > produced) {
-      const err = new Error(`Reject (${reject_qty}) + Rework (${rework_qty}) cannot exceed produced quantity (${produced})`);
-      err.status = 422;
-      throw err;
-    }
 
     const { rows: existing } = await client.query(
-      `SELECT id FROM quality_entries
+      `SELECT id, reject_qty, rework_qty, rejection_reason, rework_reason FROM quality_entries
        WHERE machine_id = $1
          AND shift_id   = $2
          AND COALESCE(shift_date, (created_at AT TIME ZONE 'Asia/Kolkata')::date) = $3::date
        ORDER BY id
-       LIMIT 2 FOR UPDATE`,
+       FOR UPDATE`,
       [machine_id, shift_id, date]
     );
 
-    if (existing.length > 1) {
-      throw Object.assign(new Error('Multiple quality totals exist for this machine, shift and date. An administrator must review them before saving.'), {
-        status: 409, code: 'QUALITY_TOTALS_AMBIGUOUS'
-      });
+    const keep = sent || fromTotals(totals, linesOf(existing));
+    const reject = keep.filter(l => l.kind === 'REJECT').reduce((n, l) => n + l.qty, 0);
+    const rework = keep.filter(l => l.kind === 'REWORK').reduce((n, l) => n + l.qty, 0);
+    if (produced > 0 && (reject + rework) > produced) {
+      const err = new Error(`Reject (${reject}) + Rework (${rework}) cannot exceed produced quantity (${produced})`);
+      err.status = 422;
+      throw err;
     }
 
-    if (existing.length > 0) {
+    if (existing.length) {
+      await client.query('DELETE FROM quality_entries WHERE id = ANY($1::bigint[])', [existing.map(row => Number(row.id))]);
+    }
+    if (keep.length) {
       await client.query(
-        `UPDATE quality_entries
-         SET reject_qty = $1, rework_qty = $2, entered_by = $3, shift_date = $4,
-             rejection_reason = CASE WHEN $8::boolean THEN $6 ELSE rejection_reason END,
-             rework_reason = CASE WHEN $9::boolean THEN $7 ELSE rework_reason END
-         WHERE id = $5`,
-        [reject_qty, rework_qty, user_id, date, existing[0].id, rejectReason, reworkReason,
-          rejection_reason !== undefined, rework_reason !== undefined]
+        `INSERT INTO quality_entries (machine_id, shift_id, shift_date, reject_qty, rework_qty, entered_by, rejection_reason, rework_reason)
+         SELECT $1, $2, $3::date, line.reject_qty, line.rework_qty, $4, line.rejection_reason, line.rework_reason
+           FROM unnest($5::int[], $6::int[], $7::text[], $8::text[])
+                AS line(reject_qty, rework_qty, rejection_reason, rework_reason)`,
+        [machine_id, shift_id, date, user_id,
+          keep.map(l => (l.kind === 'REJECT' ? l.qty : 0)),
+          keep.map(l => (l.kind === 'REWORK' ? l.qty : 0)),
+          keep.map(l => (l.kind === 'REJECT' ? l.reason : null)),
+          keep.map(l => (l.kind === 'REWORK' ? l.reason : null))]
       );
-      await client.query('COMMIT');
-      return { action: "updated" };
     }
-
-    await client.query(
-      `INSERT INTO quality_entries (machine_id, shift_id, shift_date, reject_qty, rework_qty, entered_by, rejection_reason, rework_reason)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [machine_id, shift_id, date, reject_qty, rework_qty, user_id, rejectReason, reworkReason]
-    );
     await client.query('COMMIT');
-    return { action: "created" };
+    return { action: existing.length ? 'updated' : 'created', reject, rework, lines: keep.length };
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
     throw error;
@@ -256,3 +377,23 @@ exports.upsertQualityEntryService = async ({
     client.release();
   }
 };
+
+/**
+ * An older client's totals as lines. A reason it sent goes with its total;
+ * a reason it left out keeps the saved lines when the total is unchanged,
+ * or else the saved reasons together.
+ */
+function fromTotals(totals, saved) {
+  const out = [];
+  for (const kind of Object.keys(KINDS)) {
+    const { qty, reason } = totals[kind];
+    if (!(qty > 0)) continue;
+    if (reason !== undefined) { out.push({ kind, qty, reason }); continue; }
+    const before = saved.filter(l => l.kind === kind);
+    if (before.reduce((n, l) => n + l.qty, 0) === qty) out.push(...before);
+    else out.push({ kind, qty, reason: joinReasons(before, kind)?.slice(0, 500) || null });
+  }
+  return mergeLines(out);
+}
+
+exports._internal = { linesOf, parseLines, mergeLines, fromTotals, joinReasons };

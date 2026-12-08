@@ -4,6 +4,7 @@ const router     = express.Router();
 const access = require('../middleware/access.middleware');
 const auth = require('../middleware/auth.middleware');
 const svc        = require('./charts.service');
+const timeline   = require('../dashboard/timeline.service');
 const heavy      = require('../middleware/heavy.middleware');
 
 /* GET /api/charts/meta */
@@ -30,6 +31,25 @@ router.get('/data', auth, access.any('page:charts:view', 'page:dashboard:live:vi
       date:      date       || today
     });
 
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/* GET /api/charts/timeline?machine_id=&date=&shift_id=
+   The machine page's Shift Timeline for one shift as it ran on a date, or for
+   the whole day when no shift is given — with the jobs that ran and the parts
+   each made. Reads a day of samples, so it waits its turn with other heavy
+   reads. */
+router.get('/timeline', auth, access.any('page:charts:view', 'page:dashboard:live:view'), heavy, async (req, res, next) => {
+  try {
+    const { machine_id, date, shift_id } = req.query;
+    if (!machine_id) return res.status(400).json({ success: false, message: 'machine_id required' });
+    const data = await timeline.historyTimeline({
+      machineId: machine_id, companyId: req.user.company_id, date: date || undefined, shiftId: shift_id
+    });
+    if (!data) return res.status(404).json({ success: false, message: 'Machine not found' });
     res.json({ success: true, data });
   } catch (err) {
     next(err);
