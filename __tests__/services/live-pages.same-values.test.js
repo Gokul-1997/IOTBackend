@@ -49,6 +49,17 @@ test('the card and the machine page carry the same Part No', async () => {
   expect(card.operator_name).toBe(page.operator.operator_name);
 });
 
+test('both Live views use the reported component without borrowing another part’s target', async () => {
+  given('PN-45-1002');
+  const details = { part_name: 'Valve body', part_number: '00452-A', operation_number: 'OP20' };
+  answers.push([/FROM machine_component_state/, [{ machine_id: 25, component_id: 19, details }]]);
+  const { card, page } = await bothPages();
+  expect(card).toMatchObject({ part_name: 'Valve body', part_number: '00452-A', component_id: 19, target_qty: 0 });
+  expect(page.job).toMatchObject({ part_name: 'Valve body', part_number: '00452-A', target_qty: 0, reported_component: details });
+  expect(calls.filter(c => /FROM machine_component_state/.test(c.text)).map(c => c.params))
+    .toEqual([[4, [25]], [4, [25]]]);
+});
+
 /* 3 Dec 2026, the user: "operator photo added but the dashboard shows the name, not the photo". */
 test('the card and the machine page carry the operator\u2019s photo with the name; none is null', async () => {
   given('PN-45-1002');

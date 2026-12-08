@@ -1,5 +1,5 @@
 const db = require('../db');
-const { plantSql, sharedEntityPlantSql } = require('../lib/read-scope');
+const { plantSql, entityPlantSql, sharedEntityPlantSql } = require('../lib/read-scope');
 const { fleetPage } = require('./fleet-page');
 const { machineOrder } = require('../lib/machine-order');
 const energyStore = require('./energy-store');
@@ -55,6 +55,30 @@ function lastDowntimeOf(row) {
     ended_at: when(row.ended_at),
     source: row.source === 'controller' ? 'controller' : 'manual',
     entered_by: text(row.entered_by)
+  };
+}
+
+async function reportedComponents(companyId, plantId, machineIds) {
+  const { rows } = await db.query(`
+    SELECT s.machine_id, s.component_id, s.details
+      FROM machine_component_state s
+      JOIN machines m ON m.id = s.machine_id AND m.company_id = s.company_id
+        AND m.plant_id IS NOT DISTINCT FROM s.plant_id
+     WHERE s.company_id = $1 AND s.machine_id = ANY($2::int[]) AND s.details IS NOT NULL${entityPlantSql('s', plantId, companyId)}
+  `, [companyId, machineIds]);
+  return new Map(rows.map(row => [row.machine_id, row]));
+}
+
+function liveComponent(job, reported) {
+  if (!reported) return job || {};
+  const sameComponent = reported.component_id != null && reported.component_id === job?.component_id;
+  const { details } = reported;
+  return {
+    part_name: details.part_name,
+    part_number: details.part_number,
+    component_id: reported.component_id,
+    target_qty: details.target ?? (sameComponent ? job.target_qty ?? job.target : null),
+    reported_component: details
   };
 }
 
@@ -196,6 +220,7 @@ exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
   jobRows.forEach(r => {
     jobMap[r.machine_id] = r;
   });
+  const reported = await reportedComponents(company_id, plant_id, machineIds);
 
   /* ================= PRODUCTION ================= */
   /*
@@ -300,7 +325,7 @@ exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
 
     const live = liveMap[m.id] || {};
     const prod = prodMap[m.id] || {};
-    const job  = jobMap[m.id]  || {};
+    const job  = liveComponent(jobMap[m.id], reported.get(m.id));
 
     const rawStatus     = (live.machine_status || '').toUpperCase();
     const alarm         = !!live.alarm; // handles boolean true, integer 1, string "true"
@@ -420,6 +445,7 @@ exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
       component_id: job.component_id || null,
       // "Part No" on the card and on the machine page alike (the user, 25 Oct 2026)
       part_number:  job.part_number  || null,
+      reported_component: job.reported_component || null,
 
       status,
       alarm,
@@ -567,6 +593,8 @@ exports.machineDetail = async (plantId, machineId, companyId) => {
     `, [machineId]);
 
     const component = jobDetailRows[0] || null;
+    const reported = await reportedComponents(companyId, plantId, [machineId]);
+    const shownPart = liveComponent(component, reported.get(Number(machineId)));
  
     /* ================= PRODUCTION ================= */
  
@@ -867,14 +895,17 @@ exports.machineDetail = async (plantId, machineId, companyId) => {
       },
 
       job: {
-        part_name: component?.part_name || '--',
+        part_name: shownPart.part_name || '--',
         // part_number from components table; fallback to component_id FK from machine_current_job
-        component_id: component?.part_number || component?.component_id || '--',
+        component_id: shownPart.part_number || shownPart.component_id || '--',
         // "Part No" on this page and on the Live Dashboard card alike (the user, 25 Oct 2026)
-        part_number:  component?.part_number || null,
-        target_qty:   component?.target      || 0,
+        part_number:  shownPart.part_number || null,
+        target_qty:   shownPart.target_qty ?? shownPart.target ?? 0,
+        reported_component: shownPart.reported_component || null,
         achieved_qty: achievedBase,
-        cycle_time: component?.cycle_time || null
+        cycle_time: shownPart.reported_component
+          ? (shownPart.reported_component.cycle_time_seconds ? { seconds: shownPart.reported_component.cycle_time_seconds } : null)
+          : component?.cycle_time || null
       },
 
       production: {
