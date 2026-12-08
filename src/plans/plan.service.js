@@ -31,6 +31,10 @@ const APP_MODULES = [
   { key: 'analytics-downtime',    label: 'Downtime Analysis',      group: 'Analytics', actions: ['view', 'export'] },
   { key: 'analytics-operators',   label: 'Operator Performance',   group: 'Analytics', actions: ['view', 'export'] },
   { key: 'analytics-oee',         label: 'OEE Dashboard',          group: 'Analytics', actions: ['view', 'export'] },
+  /* `settings` ("Tariff Settings") opens Master → Energy Tariff, the ₹ per
+     Unit. Machine hour rates were on that page too until 8 Dec 2026; they are
+     a module of their own now (hour-rates), so a company without Energy still
+     has them. */
   { key: 'analytics-energy',      label: 'Energy Dashboard',       group: 'Analytics', actions: ['view', 'export', 'settings'] },
 
   // ── OEE & Reports (widget-level control) ──
@@ -66,6 +70,13 @@ const APP_MODULES = [
 
   // ── Master pages (CRUD) ──
   { key: 'machines',       label: 'Machines',         group: 'Master', actions: ['view', 'create', 'edit', 'delete'] },
+  /* Each machine's ₹ per hour, which prices lost time on the Downtime and OEE
+     screens (8 Dec 2026, the user: "Energy and Machine hour rate separate
+     pages; super admin shows or hides each; taking one away must not affect
+     the other"). Its own module, apart from Energy; migration 077 gave it to
+     every company and role that could set rates before. */
+  { key: 'hour-rates',     label: 'Machine Hour Rates', group: 'Master', actions: ['view', 'edit'],
+    actionLabels: { edit: 'Edit rates' } },
   { key: 'component',      label: 'Component',        group: 'Master', actions: ['view', 'create', 'edit', 'delete'] },
   { key: 'job',            label: 'Job',              group: 'Master', actions: ['view', 'create', 'edit', 'delete'] },
   { key: 'shifts',         label: 'Shifts',           group: 'Master', actions: ['view', 'create', 'edit', 'delete'] },

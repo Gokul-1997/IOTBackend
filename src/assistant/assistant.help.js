@@ -13,7 +13,7 @@ const SECTIONS = [
 - Dashboards: Live Dashboard (every machine right now), Factory Overall, Maintenance, Breakdown, Schedule, Alarms, Downtime, Operators, OEE, Energy.
 - Analytics: Reports, Charts, Quality, Maintenance Report.
 - Alarms (active alarms to deal with), Downtime (record why a machine stopped), Maintenance (tickets, schedules, logs).
-- Master: Machines, Program Transfer, Component, Job, Lines, Shifts, Operators, Tariff & Rates.
+- Master: Machines, Program Transfer, Component, Job, Lines, Shifts, Operators, Energy Tariff, Machine Hour Rates.
 - Admin (company admin only): Users, Roles & Permissions.
 The bell (top right) holds notifications; your name opens Profile, Settings and Sign out.`
   },
@@ -56,7 +56,7 @@ The bell (top right) holds notifications; your name opens Profile, Settings and 
     keywords: 'downtime down stopped stop reason reasons idle unaccounted loss availability record cost rupees money hour rate',
     text: `- Downtime (top menu): record why a machine stopped — the reason, and when it started and ended.
 - Dashboards → Downtime shows losses by reason, availability, and idle time that nobody gave a reason for ("unaccounted"). The more reasons are recorded, the less is unaccounted.
-- It also shows what the recorded downtime cost in rupees, by reason and by machine: the hours × that machine's ₹ per hour from Master → Tariff & Rates (Loading for 2 hours on a ₹200-an-hour machine = ₹400). A machine with no rate is not priced.`
+- It also shows what the recorded downtime cost in rupees, by reason and by machine: the hours × that machine's ₹ per hour from Master → Machine Hour Rates (Loading for 2 hours on a ₹200-an-hour machine = ₹400). A machine with no rate is not priced.`
   },
   {
     id: 'maintenance', title: 'Maintenance: tickets, schedules and reports',
@@ -78,7 +78,7 @@ The bell (top right) holds notifications; your name opens Profile, Settings and 
     id: 'energy', title: 'Energy and costs',
     keywords: 'energy power kwh electricity cost tariff rate rupees bill overload peak per part',
     text: `- Dashboards → Energy: kWh used, cost, kWh per part, and machines over their overload limit.
-- Costs need the tariff: Master → Tariff & Rates holds the electricity rate (₹ per kWh) and each machine's ₹ per hour.
+- Costs need the tariff: Master → Energy Tariff holds the electricity rate (₹ per kWh). Each machine's ₹ per hour, which prices downtime, is on Master → Machine Hour Rates.
 - Energy is known only for machines whose device sends an energy counter.`
   },
   {

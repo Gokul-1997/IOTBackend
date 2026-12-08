@@ -9,6 +9,7 @@ module.exports = app => {
 
   // ── Plant & Machine Setup ──────────────────────────────────────
   app.use('/api/machines',     require('./machines/machine.routes'));
+  app.use('/api/hour-rates',   require('./machines/hour-rate.routes'));
   app.use('/api/operators',    require('./operators/operator.routes'));
   app.use('/api/shifts',       require('./shifts/shift.routes'));
   app.use('/api/assignments',  require('./assignments/assignment.routes'));

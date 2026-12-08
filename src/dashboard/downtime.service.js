@@ -279,7 +279,7 @@ async function byShift(filter) {
    Recorded downtime in rupees (8 Dec 2026, the user: "Loading for 2 hours
    on a machine at ₹200 an hour is ₹400 lost — show it for every reason
    and every machine"). Hours × that machine's own hour rate, set on
-   Master → Tariff & Rates.
+   Master → Machine Hour Rates.
    ───────────────────────────────────────────────────────────── */
 
 /**

@@ -31,6 +31,7 @@ const MACHINE_TABLE = {
 const EDITABLE = ['machine_serial_no', 'line_id', 'plant_id', 'x_axis', 'y_axis', 'z_axis',
   'fourth_axis', 'fifth_axis', 'twin_spindle', 'twin_table', 'atc_tool_capacity', 'model',
   'mmc_no', 'controller', 'spindle_rpm', 'image_url', 'hour_rate', 'program_path', 'controller_type', 'ip_address'];
+exports.EDITABLE = EDITABLE;   // machine.routes: is anything but the hour rate being changed?
 async function lockCompany(client, companyId) {
   if (!companyId) throw { status: 403, message: 'No company on this account' };
   const { rows } = await client.query('SELECT id FROM companies WHERE id = $1 AND is_active = TRUE FOR UPDATE', [companyId]);
