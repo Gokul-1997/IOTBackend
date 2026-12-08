@@ -44,18 +44,72 @@ const MAX_SUGGESTIONS = 25;
 const badRequest = message => Object.assign(new Error(message), { status: 400 });
 const cleanReason = value => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '') || null;
 const reasonKey = reason => (reason || '').toLocaleLowerCase('en-IN');
+const text = value => (typeof value === 'string' && value.trim() ? value.trim() : null);
+const idOf = value => (value === null || value === undefined ? null : Number(value));
 
 /** The rows read back as lines: an older row holding both a reject and a
- *  rework quantity becomes two. A quantity of 0 is no line. */
+ *  rework quantity becomes two. A quantity of 0 is no line. Each line keeps
+ *  the component it was saved for, and that component's name then. */
 function linesOf(rows) {
   const out = [];
   for (const row of rows) {
     for (const [kind, col] of Object.entries(KINDS)) {
       const qty = Number(row[col.qty]);
-      if (Number.isFinite(qty) && qty > 0) out.push({ kind, qty: Math.round(qty), reason: cleanReason(row[col.reason]) });
+      if (Number.isFinite(qty) && qty > 0) {
+        out.push({ kind, qty: Math.round(qty), reason: cleanReason(row[col.reason]),
+                   component_id: idOf(row.component_id), component_name: text(row.component_name) });
+      }
     }
   }
   return out;
+}
+
+// ─────────────────────────────────────────────────────────────
+// Components (8 Dec 2026, the user: "in case 2 components run that time,
+// select which component"). A line can be for a component that ran on the
+// machine in the shift — its jobs, earliest first — or for any other of the
+// machine's components, in case its job was not started in the app.
+// ─────────────────────────────────────────────────────────────
+const MAX_COMPONENT_CHOICES = 300;
+
+/** $1 company, $2 machine, $3 shift, $4 date; with `ids`, $5 the ids to look up. */
+const componentChoicesSql = ids => `
+  WITH win AS (
+    SELECT (($4::date + s.start_time) AT TIME ZONE 'Asia/Kolkata') AS w_from,
+           ((CASE WHEN s.start_time >= s.end_time THEN $4::date + INTERVAL '1 day' + s.end_time
+                  ELSE $4::date + s.end_time END) AT TIME ZONE 'Asia/Kolkata') AS w_to
+      FROM shifts s WHERE s.id = $3 AND s.company_id = $1
+  ), ran AS (
+    SELECT j.component_id, MIN(GREATEST(j.started_at, w.w_from)) AS first_at
+      FROM machine_current_job j CROSS JOIN win w
+     WHERE j.company_id = $1 AND j.machine_id = $2 AND j.component_id IS NOT NULL
+       AND j.started_at < w.w_to
+       AND (j.ended_at > w.w_from OR (j.ended_at IS NULL AND j.is_active))
+     GROUP BY j.component_id
+  )
+  SELECT c.id, c.part_name, c.part_number, c.operation_number, (r.component_id IS NOT NULL) AS ran
+    FROM components c
+    LEFT JOIN ran r ON r.component_id = c.id
+   WHERE c.company_id = $1 AND (c.machine_id = $2 OR r.component_id IS NOT NULL)${ids ? ' AND c.id = ANY($5::int[])' : ''}
+   ORDER BY r.first_at NULLS LAST, LOWER(COALESCE(NULLIF(BTRIM(c.part_name), ''), c.part_number)) NULLS LAST, c.id
+   ${ids ? '' : `LIMIT ${MAX_COMPONENT_CHOICES}`}`;
+
+/** "Gear housing" — or its part number, when it has no name. */
+const componentName = row => text(row.part_name) || text(row.part_number) || 'Unnamed part';
+
+/** The components a line may be for, those that ran in the shift first.
+ *  With `ids`, only those (to check what a save names, without a limit). */
+async function componentChoices(client, { company_id, machine_id, shift_id, date }, ids) {
+  const params = [company_id, Number(machine_id), Number(shift_id), date];
+  if (ids) params.push(ids);
+  const { rows } = await client.query(componentChoicesSql(ids), params);
+  return rows.map(row => ({
+    id: Number(row.id),
+    name: componentName(row),
+    part_number: text(row.part_number),
+    operation_number: text(row.operation_number),
+    ran: row.ran === true
+  }));
 }
 
 /** "Hole oversize; Not fit" — the distinct reasons of one kind. */
@@ -65,17 +119,26 @@ function joinReasons(lines, kind) {
   return seen.size ? [...seen.values()].join('; ') : null;
 }
 
-/** The same reason typed twice is one line with both quantities. */
+/** The same reason typed twice for the same component is one line with both quantities. */
 function mergeLines(lines) {
   const out = [];
   for (const l of lines) {
-    const same = out.find(o => o.kind === l.kind && reasonKey(o.reason) === reasonKey(l.reason));
+    const same = out.find(o => o.kind === l.kind && (o.component_id ?? null) === (l.component_id ?? null)
+                               && reasonKey(o.reason) === reasonKey(l.reason));
     if (same) same.qty += l.qty; else out.push({ ...l });
   }
   return out;
 }
 
-/** The lines as sent: an array of { kind: 'REJECT' | 'REWORK', qty, reason }. */
+/** REJECT or REWORK, as sent in any case; null when not sent. */
+function parseKind(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const kind = typeof value === 'string' ? value.toUpperCase() : '';
+  if (!KINDS[kind]) throw badRequest('The type must be REJECT or REWORK.');
+  return kind;
+}
+
+/** The lines as sent: an array of { kind: 'REJECT' | 'REWORK', qty, reason, component_id? }. */
 function parseLines(value) {
   if (!Array.isArray(value)) throw badRequest('Reason lines must be a list.');
   const lines = value.map((line, k) => {
@@ -89,7 +152,13 @@ function parseLines(value) {
         && (typeof line.reason !== 'string' || line.reason.length > 500 || line.reason.includes('\u0000'))) {
       throw badRequest(`${at}: the reason must be text of at most 500 characters.`);
     }
-    return { kind, qty, reason: cleanReason(line.reason) };
+    let component_id = null;
+    if (line.component_id !== undefined && line.component_id !== null && line.component_id !== '') {
+      const id = typeof line.component_id === 'string' && line.component_id.trim() ? Number(line.component_id) : line.component_id;
+      if (!Number.isSafeInteger(id) || id < 1) throw badRequest(`${at}: the component is not valid.`);
+      component_id = id;
+    }
+    return { kind, qty, reason: cleanReason(line.reason), component_id, component_name: null };
   });
   for (const kind of Object.keys(KINDS)) {
     if (lines.filter(l => l.kind === kind).length > MAX_LINES_PER_KIND) {
@@ -193,7 +262,7 @@ exports.getQualityDashboardService = async ({ company_id, machine_id, shift_id, 
   // 4. Quality entries: one row per reason line (8 Dec 2026), or a single
   //    older row carrying both quantities — every reader sums them.
   const { rows: qRows } = await db.query(
-    `SELECT id, reject_qty, rework_qty, rejection_reason, rework_reason
+    `SELECT id, reject_qty, rework_qty, rejection_reason, rework_reason, component_id, component_name
      FROM quality_entries
      WHERE machine_id = $1
        AND shift_id   = $2
@@ -201,10 +270,16 @@ exports.getQualityDashboardService = async ({ company_id, machine_id, shift_id, 
      ORDER BY id`,
     [machine_id, shift_id, date]
   );
-  const lines = linesOf(qRows);
 
   // 5. The reasons this company has used lately, to pick from when typing one
   const suggestions = await reasonSuggestions(company_id);
+
+  // 6. The components a line can be for: those that ran in the shift first.
+  //    A line names its component as it is called now, or as it was called
+  //    when saved if it has since been deleted or moved.
+  const components = await componentChoices(db, { company_id, machine_id, shift_id, date });
+  const named = new Map(components.map(c => [c.id, c.name]));
+  const lines = linesOf(qRows).map(l => ({ ...l, component_name: named.get(l.component_id) ?? l.component_name }));
 
   const reject   = qRows.reduce((sum, row) => sum + Math.max(0, Number(row.reject_qty) || 0), 0);
   const rework   = qRows.reduce((sum, row) => sum + Math.max(0, Number(row.rework_qty) || 0), 0);
@@ -247,7 +322,7 @@ exports.getQualityDashboardService = async ({ company_id, machine_id, shift_id, 
       rework,
       quality_percent
     },
-    // every reason with its own quantity, in the order entered
+    // every reason with its own quantity and component, in the order entered
     quality_lines: lines,
     // the same reasons as one line each, for screens that show a summary
     quality_reasons: {
@@ -255,6 +330,8 @@ exports.getQualityDashboardService = async ({ company_id, machine_id, shift_id, 
       rework: joinReasons(lines, 'REWORK')
     },
     reason_suggestions: suggestions,
+    // what a line can be for; `ran`: the machine ran it in this shift
+    components,
     oee,
     hourly
   };
@@ -264,15 +341,19 @@ exports.getQualityDashboardService = async ({ company_id, machine_id, shift_id, 
 // SAVE the rejects and rework of a machine + shift + date
 //
 // The lines sent replace the ones saved: what the dialog shows is what is
-// kept. An older client still sends one total of each with one reason; that
-// is read as up to two lines, and a reason it leaves out keeps the reasons
-// already saved for those parts.
+// kept. With `kind` (8 Dec 2026: Rejected and Rework are separate dialogs)
+// only that kind's lines are replaced — the other kind's stay as saved, even
+// if someone changed them since this dialog opened. Without it every line is
+// replaced, as before. An older client still sends one total of each with one
+// reason; that is read as up to two lines, and a reason it leaves out keeps
+// the reasons already saved for those parts.
 // ─────────────────────────────────────────────────────────────
 exports.upsertQualityEntryService = async ({
   company_id,
   machine_id,
   shift_id,
   date,
+  kind,
   lines,
   reject_qty,
   rework_qty,
@@ -288,10 +369,14 @@ exports.upsertQualityEntryService = async ({
     }
     return cleanReason(value);
   };
+  const scope = parseKind(kind);
+  if (scope && lines === undefined) throw badRequest('Send the reason lines to save rejected or rework parts on their own.');
   let sent = null;
   let totals = null;
   if (lines !== undefined) {
     sent = parseLines(lines);
+    // the other kind's lines may come along (for an API that replaces both): they are not changed here
+    if (scope) sent = sent.filter(l => l.kind === scope);
   } else {
     reject_qty = Number(reject_qty);
     rework_qty = Number(rework_qty);
@@ -334,7 +419,7 @@ exports.upsertQualityEntryService = async ({
     const produced = Number(prodRows[0]?.produced || 0);
 
     const { rows: existing } = await client.query(
-      `SELECT id, reject_qty, rework_qty, rejection_reason, rework_reason FROM quality_entries
+      `SELECT id, reject_qty, rework_qty, rejection_reason, rework_reason, component_id, component_name FROM quality_entries
        WHERE machine_id = $1
          AND shift_id   = $2
          AND COALESCE(shift_date, (created_at AT TIME ZONE 'Asia/Kolkata')::date) = $3::date
@@ -342,34 +427,67 @@ exports.upsertQualityEntryService = async ({
        FOR UPDATE`,
       [machine_id, shift_id, date]
     );
+    const before = linesOf(existing);
 
-    const keep = sent || fromTotals(totals, linesOf(existing));
-    const reject = keep.filter(l => l.kind === 'REJECT').reduce((n, l) => n + l.qty, 0);
-    const rework = keep.filter(l => l.kind === 'REWORK').reduce((n, l) => n + l.qty, 0);
+    // A component named on a line must be one of the machine's, or one it ran
+    // in the shift, or the one the line was already saved for (it may since
+    // have moved): never another machine's or company's. Its name is kept.
+    const wanted = [...new Set((sent || []).map(l => l.component_id).filter(id => id !== null))];
+    if (wanted.length) {
+      const names = new Map(before.filter(l => l.component_id !== null).map(l => [l.component_id, l.component_name]));
+      for (const c of await componentChoices(client, { company_id, machine_id, shift_id, date }, wanted)) names.set(c.id, c.name);
+      if (wanted.some(id => !names.has(id))) {
+        throw badRequest('A component chosen is not one of this machine\'s components. Reload the page and choose again.');
+      }
+      for (const l of sent) if (l.component_id !== null) l.component_name = (names.get(l.component_id) || '').slice(0, 255) || null;
+    }
+
+    const keep = sent || fromTotals(totals, before);
+    // with a kind, the other kind's saved lines stay as they are
+    const all = scope ? [...before.filter(l => l.kind !== scope), ...keep] : keep;
+    const reject = all.filter(l => l.kind === 'REJECT').reduce((n, l) => n + l.qty, 0);
+    const rework = all.filter(l => l.kind === 'REWORK').reduce((n, l) => n + l.qty, 0);
     if (produced > 0 && (reject + rework) > produced) {
       const err = new Error(`Reject (${reject}) + Rework (${rework}) cannot exceed produced quantity (${produced})`);
       err.status = 422;
       throw err;
     }
 
-    if (existing.length) {
-      await client.query('DELETE FROM quality_entries WHERE id = ANY($1::bigint[])', [existing.map(row => Number(row.id))]);
+    // What goes: every saved row, or with a kind the rows of that kind. An
+    // older row holding both kinds loses only this kind's quantity and reason.
+    const has = (row, k) => Number(row[KINDS[k].qty]) > 0;
+    const other = scope === 'REJECT' ? 'REWORK' : 'REJECT';
+    const touched = scope ? existing.filter(row => has(row, scope)) : existing;
+    const remove = scope ? touched.filter(row => !has(row, other)) : existing;
+    const clear = scope ? touched.filter(row => has(row, other)) : [];
+    if (remove.length) {
+      await client.query('DELETE FROM quality_entries WHERE id = ANY($1::bigint[])', [remove.map(row => Number(row.id))]);
+    }
+    if (clear.length) {
+      await client.query(
+        `UPDATE quality_entries SET ${KINDS[scope].qty} = 0, ${KINDS[scope].reason} = NULL WHERE id = ANY($1::bigint[])`,
+        [clear.map(row => Number(row.id))]
+      );
     }
     if (keep.length) {
       await client.query(
-        `INSERT INTO quality_entries (machine_id, shift_id, shift_date, reject_qty, rework_qty, entered_by, rejection_reason, rework_reason)
-         SELECT $1, $2, $3::date, line.reject_qty, line.rework_qty, $4, line.rejection_reason, line.rework_reason
-           FROM unnest($5::int[], $6::int[], $7::text[], $8::text[])
-                AS line(reject_qty, rework_qty, rejection_reason, rework_reason)`,
+        `INSERT INTO quality_entries (machine_id, shift_id, shift_date, reject_qty, rework_qty, entered_by, rejection_reason, rework_reason,
+                                      component_id, component_name)
+         SELECT $1, $2, $3::date, line.reject_qty, line.rework_qty, $4, line.rejection_reason, line.rework_reason,
+                line.component_id, line.component_name
+           FROM unnest($5::int[], $6::int[], $7::text[], $8::text[], $9::int[], $10::text[])
+                AS line(reject_qty, rework_qty, rejection_reason, rework_reason, component_id, component_name)`,
         [machine_id, shift_id, date, user_id,
           keep.map(l => (l.kind === 'REJECT' ? l.qty : 0)),
           keep.map(l => (l.kind === 'REWORK' ? l.qty : 0)),
           keep.map(l => (l.kind === 'REJECT' ? l.reason : null)),
-          keep.map(l => (l.kind === 'REWORK' ? l.reason : null))]
+          keep.map(l => (l.kind === 'REWORK' ? l.reason : null)),
+          keep.map(l => l.component_id ?? null),
+          keep.map(l => l.component_name ?? null)]
       );
     }
     await client.query('COMMIT');
-    return { action: existing.length ? 'updated' : 'created', reject, rework, lines: keep.length };
+    return { action: touched.length ? 'updated' : 'created', reject, rework, lines: keep.length };
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
     throw error;
@@ -388,12 +506,12 @@ function fromTotals(totals, saved) {
   for (const kind of Object.keys(KINDS)) {
     const { qty, reason } = totals[kind];
     if (!(qty > 0)) continue;
-    if (reason !== undefined) { out.push({ kind, qty, reason }); continue; }
+    if (reason !== undefined) { out.push({ kind, qty, reason, component_id: null, component_name: null }); continue; }
     const before = saved.filter(l => l.kind === kind);
     if (before.reduce((n, l) => n + l.qty, 0) === qty) out.push(...before);
-    else out.push({ kind, qty, reason: joinReasons(before, kind)?.slice(0, 500) || null });
+    else out.push({ kind, qty, reason: joinReasons(before, kind)?.slice(0, 500) || null, component_id: null, component_name: null });
   }
   return mergeLines(out);
 }
 
-exports._internal = { linesOf, parseLines, mergeLines, fromTotals, joinReasons };
+exports._internal = { linesOf, parseLines, parseKind, mergeLines, fromTotals, joinReasons, componentChoices };

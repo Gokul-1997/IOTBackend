@@ -346,9 +346,27 @@ describe('POST /api/quality/entry', () => {
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ success: true, action: 'updated', reject: 3, rework: 1, lines: 3 });
     expect(mockDb.calls().find(c => /DELETE FROM quality_entries/.test(c.text)).params).toEqual([[1, 2]]);
-    expect(mockDb.calls().find(c => /INSERT INTO quality_entries/.test(c.text)).params.slice(4))
+    const insert = mockDb.calls().find(c => /INSERT INTO quality_entries/.test(c.text));
+    expect(insert.params.slice(4, 8))
       .toEqual([[2, 1, 0], [0, 0, 1], ['Hole oversize', 'Not fit', null], [null, null, 'Burr']]);
+    // no component sent: none saved
+    expect(insert.params.slice(8)).toEqual([[null, null, null], [null, null, null]]);
     expect(mockDb.calls().at(-1).text).toBe('COMMIT');
+  });
+
+  test('the Rework dialog saves only rework lines, for the component chosen', async () => {
+    mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }] }, { rows: [{ produced: 10 }] },
+      { rows: [{ id: 1, reject_qty: 4, rework_qty: 0 }, { id: 2, reject_qty: 0, rework_qty: 1 }] },
+      { rows: [{ id: 31, part_name: 'Gear housing', part_number: '45-221', operation_number: '20', ran: true }] });
+    const res = await request(makeApp()).post('/api/quality/entry').send({
+      machine_id: 23, shift_id: 5, date: '2026-05-06', kind: 'REWORK',
+      lines: [{ kind: 'REJECT', qty: 4, reason: null }, { kind: 'REWORK', qty: 2, reason: 'Burr', component_id: 31 }]
+    });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ success: true, action: 'updated', reject: 4, rework: 2, lines: 1 });
+    expect(mockDb.calls().find(c => /DELETE FROM quality_entries/.test(c.text)).params).toEqual([[2]]);
+    const insert = mockDb.calls().find(c => /INSERT INTO quality_entries/.test(c.text));
+    expect(insert.params.slice(4)).toEqual([[0], [2], [null], ['Burr'], [31], ['Gear housing']]);
   });
 
   test.each([

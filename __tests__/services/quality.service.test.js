@@ -65,7 +65,8 @@ function queueDashboard({
     { rows: [SHIFT_ROW] },                                    // shift
     { rows: hourly.length ? hourly : [{ hour_start: '2026-05-06T02:30:00Z', produced_qty: produced, run_seconds: runSeconds, idle_seconds: 0, cycle_time_seconds: 60, planned_seconds: 3600 }] }, // one observed shift query
     { rows: [{ id: 1, reject_qty: reject, rework_qty: rework, rejection_reason: rejectionReason, rework_reason: reworkReason }] }, // quality entries
-    { rows: [] }                                              // reasons used lately
+    { rows: [] },                                             // reasons used lately
+    { rows: [] }                                              // the components a line can be for
   );
 }
 
@@ -106,8 +107,8 @@ describe('getQualityDashboardService', () => {
     expect(result.quality_reasons).toEqual({ rejection: 'Diameter out of tolerance', rework: 'Burr removal' });
     // an older row holding both quantities reads as two lines
     expect(result.quality_lines).toEqual([
-      { kind: 'REJECT', qty: 2, reason: 'Diameter out of tolerance' },
-      { kind: 'REWORK', qty: 1, reason: 'Burr removal' }
+      { kind: 'REJECT', qty: 2, reason: 'Diameter out of tolerance', component_id: null, component_name: null },
+      { kind: 'REWORK', qty: 1, reason: 'Burr removal', component_id: null, component_name: null }
     ]);
   });
 
@@ -126,15 +127,16 @@ describe('getQualityDashboardService', () => {
         { kind: 'REWORK', reason: 'Burr', n: 4 }, { kind: 'REJECT', reason: 'Not fit', n: 1 }
       ] });
     const result = await quality.getQualityDashboardService(BASE_ARGS);
+    const none = { component_id: null, component_name: null };
     expect(result.quality_lines).toEqual([
-      { kind: 'REJECT', qty: 2, reason: 'Hole oversize' },
-      { kind: 'REJECT', qty: 1, reason: 'Not fit' },
-      { kind: 'REWORK', qty: 3, reason: 'Burr' }
+      { kind: 'REJECT', qty: 2, reason: 'Hole oversize', ...none },
+      { kind: 'REJECT', qty: 1, reason: 'Not fit', ...none },
+      { kind: 'REWORK', qty: 3, reason: 'Burr', ...none }
     ]);
     expect(result.production).toMatchObject({ reject: 3, rework: 3, accepted: 4 });
     expect(result.quality_reasons).toEqual({ rejection: 'Hole oversize; Not fit', rework: 'Burr' });
     expect(result.reason_suggestions).toEqual({ rejection: ['Hole oversize', 'Not fit'], rework: ['Burr'] });
-    const q = mockDb.calls().at(-1);
+    const q = mockDb.calls().find(c => /reason, COUNT\(\*\)|SUM\(n\)/.test(c.text));
     expect(q.params).toEqual([4]);
     expect(q.text).toMatch(/JOIN machines m ON m\.id = q\.machine_id AND m\.company_id = \$1/);
   });
@@ -173,7 +175,7 @@ describe('getQualityDashboardService', () => {
     const calls = mockDb.calls();
     const upsertCall = calls.find(c => c.text.includes('oee_shift_summary'));
     expect(upsertCall).toBeUndefined();
-    expect(calls).toHaveLength(5);
+    expect(calls).toHaveLength(6);
     expect(calls.every(c => /^\s*(SELECT|WITH)/.test(c.text))).toBe(true);
   });
 
@@ -406,5 +408,170 @@ describe('upsertQualityEntryService', () => {
     await expect(quality.getQualityDashboardService({...BASE_ARGS,date})).rejects.toMatchObject({status:400});
     expect(mockDb.connect).not.toHaveBeenCalled();
     expect(mockDb.calls()).toHaveLength(0);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Components and the two dialogs (8 Dec 2026, the user: "Reject and Rework
+// separate popups; in case 2 components run that time, select which
+// component; the reason list shows the component name too")
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('which component a line is for', () => {
+  const component = (id, part_name, part_number, operation_number, ran) => ({ id, part_name, part_number, operation_number, ran });
+
+  test('the dashboard lists the components that ran in the shift first, then the machine\'s others', async () => {
+    mockDb.queueResponse(
+      { rows: [MACHINE_ROW] }, { rows: [SHIFT_ROW] },
+      { rows: [{ hour_start: '2026-05-06T02:30:00Z', produced_qty: 10, run_seconds: 1800, idle_seconds: 0, cycle_time_seconds: 60, planned_seconds: 3600 }] },
+      { rows: [
+        { id: 7, reject_qty: 2, rework_qty: 0, rejection_reason: 'Hole oversize', rework_reason: null, component_id: 31, component_name: 'Old name' },
+        { id: 8, reject_qty: 1, rework_qty: 0, rejection_reason: 'Not fit', rework_reason: null, component_id: 99, component_name: 'Flange (deleted)' },
+        { id: 9, reject_qty: 0, rework_qty: 1, rejection_reason: null, rework_reason: 'Burr', component_id: null, component_name: null }
+      ] },
+      { rows: [] },
+      { rows: [component(31, 'Gear housing', '45-221', '20', true), component(32, '  ', 'SH-7', null, true),
+               component(40, 'Cover', null, '10', false)] });
+    const result = await quality.getQualityDashboardService(BASE_ARGS);
+    expect(result.components).toEqual([
+      { id: 31, name: 'Gear housing', part_number: '45-221', operation_number: '20', ran: true },
+      { id: 32, name: 'SH-7', part_number: 'SH-7', operation_number: null, ran: true },
+      { id: 40, name: 'Cover', part_number: null, operation_number: '10', ran: false }
+    ]);
+    // a line says what its component is called now, or what it was called when saved
+    expect(result.quality_lines).toEqual([
+      { kind: 'REJECT', qty: 2, reason: 'Hole oversize', component_id: 31, component_name: 'Gear housing' },
+      { kind: 'REJECT', qty: 1, reason: 'Not fit', component_id: 99, component_name: 'Flange (deleted)' },
+      { kind: 'REWORK', qty: 1, reason: 'Burr', component_id: null, component_name: null }
+    ]);
+    expect(result.production).toMatchObject({ reject: 3, rework: 1 });
+
+    const q = mockDb.calls().at(-1);
+    expect(q.params).toEqual([4, 23, 5, '2026-05-06']);
+    // the shift's own window, past midnight for a night shift, in plant time
+    expect(q.text).toMatch(/CASE WHEN s\.start_time >= s\.end_time THEN \$4::date \+ INTERVAL '1 day' \+ s\.end_time/);
+    expect(q.text).toMatch(/AT TIME ZONE 'Asia\/Kolkata'/);
+    // the jobs that overlap it, on this machine of this company; an open job runs on
+    expect(q.text).toMatch(/j\.company_id = \$1 AND j\.machine_id = \$2/);
+    expect(q.text).toMatch(/j\.started_at < w\.w_to/);
+    expect(q.text).toMatch(/j\.ended_at > w\.w_from OR \(j\.ended_at IS NULL AND j\.is_active\)/);
+    // this company's components only: the machine's own, or one it ran
+    expect(q.text).toMatch(/c\.company_id = \$1 AND \(c\.machine_id = \$2 OR r\.component_id IS NOT NULL\)/);
+    expect(q.text).toMatch(/ORDER BY r\.first_at NULLS LAST/);
+    expect(q.text).toMatch(/LIMIT 300/);
+  });
+
+  test('a line\'s component is saved with its name, checked against this machine first', async () => {
+    queueUpsert();
+    mockDb.queueResponse({ rows: [component(31, 'Gear housing', '45-221', '20', true), component(32, null, 'SH-7', null, true)] });
+    await quality.upsertQualityEntryService({ ...LINES_ARGS, kind: 'REJECT', lines: [
+      { kind: 'REJECT', qty: 2, reason: 'Hole oversize', component_id: 31 },
+      { kind: 'REJECT', qty: 1, reason: 'Hole oversize', component_id: '32' },
+      { kind: 'REJECT', qty: 1, reason: 'Not fit', component_id: null }
+    ] });
+    const check = mockDb.calls().find(c => /c\.id = ANY\(\$5::int\[\]\)/.test(c.text));
+    expect(check.params).toEqual([4, 23, 5, '2026-05-06', [31, 32]]);
+    expect(check.text).not.toMatch(/LIMIT/);
+    const p = insertOf().params;
+    expect(insertOf().text).toMatch(/component_id, component_name/);
+    // the same reason for two components stays two lines
+    expect(p[4]).toEqual([2, 1, 1]);
+    expect(p[8]).toEqual([31, 32, null]);
+    expect(p[9]).toEqual(['Gear housing', 'SH-7', null]);
+  });
+
+  test('a component that is not this machine\'s is refused, and nothing is changed', async () => {
+    queueUpsert({ existing: [saved(55, 2, 0, 'Old')] });
+    mockDb.queueResponse({ rows: [] });                      // 77 is not among the machine's components
+    await expect(quality.upsertQualityEntryService({ ...LINES_ARGS, kind: 'REJECT',
+      lines: [{ kind: 'REJECT', qty: 1, reason: 'x', component_id: 77 }] }))
+      .rejects.toMatchObject({ status: 400, message: expect.stringMatching(/not one of this machine's components/) });
+    expect(deleteOf()).toBeUndefined();
+    expect(insertOf()).toBeUndefined();
+    expect(mockDb.calls().at(-1).text).toBe('ROLLBACK');
+  });
+
+  test('the component a line was saved for stays allowed after it moved off the machine', async () => {
+    queueUpsert({ existing: [{ ...saved(55, 2, 0, 'Old'), component_id: 88, component_name: 'Flange' }] });
+    mockDb.queueResponse({ rows: [] });
+    await quality.upsertQualityEntryService({ ...LINES_ARGS, kind: 'REJECT',
+      lines: [{ kind: 'REJECT', qty: 3, reason: 'Old', component_id: 88 }] });
+    expect(insertOf().params[8]).toEqual([88]);
+    expect(insertOf().params[9]).toEqual(['Flange']);
+  });
+
+  test.each([
+    ['a component id that is not a number', [{ kind: 'REJECT', qty: 1, component_id: 'abc' }], /component is not valid/],
+    ['a component id of 0', [{ kind: 'REJECT', qty: 1, component_id: 0 }], /component is not valid/],
+    ['a component id with a fraction', [{ kind: 'REJECT', qty: 1, component_id: 3.5 }], /component is not valid/]
+  ])('%s is refused before connecting', async (_name, lines, message) => {
+    await expect(quality.upsertQualityEntryService({ ...LINES_ARGS, lines })).rejects.toMatchObject({ status: 400, message: expect.stringMatching(message) });
+    expect(mockDb.connect).not.toHaveBeenCalled();
+  });
+});
+
+describe('saving rejected and rework parts in their own dialogs', () => {
+  const both = [saved(55, 2, 0, 'Hole oversize'), saved(56, 0, 3, null, 'Burr'), saved(57, 1, 4, 'Old', 'Old rework')];
+
+  test('saving the rejected parts replaces only those; the rework is left as saved', async () => {
+    queueUpsert({ existing: both });
+    const result = await quality.upsertQualityEntryService({ ...LINES_ARGS, kind: 'reject', lines: [
+      { kind: 'REJECT', qty: 1, reason: 'Not fit' },
+      // sent along for an older API; not changed here
+      { kind: 'REWORK', qty: 9, reason: 'stale copy' }
+    ] });
+    expect(deleteOf().params).toEqual([[55]]);
+    // the older row holding both kinds keeps its rework
+    const clear = mockDb.calls().find(c => /^UPDATE quality_entries/.test(c.text));
+    expect(clear.text).toMatch(/SET reject_qty = 0, rejection_reason = NULL WHERE id = ANY/);
+    expect(clear.params).toEqual([[57]]);
+    expect(insertedLines()).toEqual([[1, 0, 'Not fit', null]]);
+    // the totals: the new rejects, and every rework part still saved (3 + 4)
+    expect(result).toEqual({ action: 'updated', reject: 1, rework: 7, lines: 1 });
+  });
+
+  test('saving the rework parts leaves the rejected ones', async () => {
+    queueUpsert({ existing: both });
+    const result = await quality.upsertQualityEntryService({ ...LINES_ARGS, kind: 'REWORK',
+      lines: [{ kind: 'REWORK', qty: 2, reason: 'Thread' }] });
+    expect(deleteOf().params).toEqual([[56]]);
+    const clear = mockDb.calls().find(c => /^UPDATE quality_entries/.test(c.text));
+    expect(clear.text).toMatch(/SET rework_qty = 0, rework_reason = NULL/);
+    expect(clear.params).toEqual([[57]]);
+    expect(insertedLines()).toEqual([[0, 2, null, 'Thread']]);
+    expect(result).toEqual({ action: 'updated', reject: 3, rework: 2, lines: 1 });
+  });
+
+  test('a first save of one kind is "created", even with the other kind on record', async () => {
+    queueUpsert({ existing: [saved(56, 0, 3, null, 'Burr')] });
+    const result = await quality.upsertQualityEntryService({ ...LINES_ARGS, kind: 'REJECT',
+      lines: [{ kind: 'REJECT', qty: 2, reason: 'Hole oversize' }] });
+    expect(deleteOf()).toBeUndefined();
+    expect(result).toEqual({ action: 'created', reject: 2, rework: 3, lines: 1 });
+  });
+
+  test('clearing one kind removes only its lines', async () => {
+    queueUpsert({ existing: both });
+    const result = await quality.upsertQualityEntryService({ ...LINES_ARGS, kind: 'REJECT', lines: [] });
+    expect(deleteOf().params).toEqual([[55]]);
+    expect(insertOf()).toBeUndefined();
+    expect(result).toEqual({ action: 'updated', reject: 0, rework: 7, lines: 0 });
+  });
+
+  test('the other kind\'s saved parts count against what the shift made', async () => {
+    queueUpsert({ produced: 8, existing: [saved(56, 0, 6, null, 'Burr')] });
+    await expect(quality.upsertQualityEntryService({ ...LINES_ARGS, kind: 'REJECT',
+      lines: [{ kind: 'REJECT', qty: 3, reason: 'x' }] }))
+      .rejects.toMatchObject({ status: 422, message: 'Reject (3) + Rework (6) cannot exceed produced quantity (8)' });
+    expect(deleteOf()).toBeUndefined();
+    expect(mockDb.calls().at(-1).text).toBe('ROLLBACK');
+  });
+
+  test.each([
+    ['an unknown type', { kind: 'SCRAP', lines: [] }, /REJECT or REWORK/],
+    ['a type with no lines', { kind: 'REJECT', lines: undefined }, /Send the reason lines/]
+  ])('%s is refused before connecting', async (_name, args, message) => {
+    await expect(quality.upsertQualityEntryService({ ...LINES_ARGS, ...args })).rejects.toMatchObject({ status: 400, message: expect.stringMatching(message) });
+    expect(mockDb.connect).not.toHaveBeenCalled();
   });
 });
