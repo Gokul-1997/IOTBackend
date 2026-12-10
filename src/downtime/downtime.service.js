@@ -2,7 +2,7 @@ const db = require('../db');
 const { pagination } = require('../lib/pagination');
 const valid = require('../lib/work-validation');
 const { ownedOrThrow } = require('../lib/tenant');
-const { addMachinePlantScope } = require('../lib/plant-scope');
+const { addMachinePlantScope, idOrNull } = require('../lib/plant-scope');
 const { tableQuery } = require('../lib/table-query');
 const { machineOrder } = require('../lib/machine-order');
 
@@ -126,12 +126,15 @@ const EVENT_TABLE = {
 };
 
 exports.getEvents = async (q) => {
-  const { company_id, machine_id, from_date, to_date, page = 1, limit = 20, plant_id = null } = q;
+  const { company_id, from_date, to_date, page = 1, limit = 20, plant_id = null } = q;
+  const machineId = eventFilterId(q.machine_id, 'Machine');
+  const shiftId = eventFilterId(q.shift_id, 'Shift');
   const conditions = [`e.company_id = $1`];
   const params = [company_id];
   let i = 2;
 
-  if (machine_id) { conditions.push(`e.machine_id = $${i++}`); params.push(machine_id); }
+  if (machineId !== null) { conditions.push(`e.machine_id = $${i++}`); params.push(machineId); }
+  if (shiftId !== null) { conditions.push(`e.shift_id = $${i++}`); params.push(shiftId); }
   if (from_date)  { conditions.push(`e.started_at >= $${i++}`); params.push(from_date); }
   if (to_date)    { conditions.push(`e.started_at <= $${i++}`); params.push(to_date); }
   addMachinePlantScope(conditions, params, 'e', plant_id);
@@ -164,6 +167,14 @@ exports.getEvents = async (q) => {
     pagination: { page: pageNum, limit: limitNum, total: parseInt(countRes.rows[0].count), totalPages: Math.ceil(parseInt(countRes.rows[0].count) / limitNum) }
   };
 };
+
+function eventFilterId(value, label) {
+  const id = idOrNull(value, label);
+  if (value != null && (!['number', 'string'].includes(typeof value) || id > 2147483647)) {
+    throw { status: 400, message: `${label} id is not valid` };
+  }
+  return id;
+}
 
 // The last 7 days unless the caller names dates. The defaults are SQL, not
 // bind values: "NOW() - INTERVAL '7 days'" sent as a value is not a time, and

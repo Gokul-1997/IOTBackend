@@ -70,6 +70,27 @@ test('events: a page or limit that is not a number falls back instead of reachin
   expect(data.params.slice(-2)).toEqual([20, 0]);
 });
 
+test('machine and shift constrain both the event count and the rows before paging, within the plant', async () => {
+  const event = { id: 100, machine_id: 9, shift_id: 3 };
+  mockDb.queueResponse({ rows: [{ count: '21' }] }, { rows: [event] });
+  const result = await svc.getEvents({ company_id: 13, plant_id: 5, machine_id: '9', shift_id: '3',
+    f_category: 'PLANNED', page: 2 });
+  const [count, data] = mockDb.calls();
+  for (const query of [count, data]) {
+    expect(query.text).toMatch(/e.company_id = \$1 AND e.machine_id = \$2 AND e.shift_id = \$3/);
+    expect(query.text).toMatch(/scoped_machine.plant_id = \$4/);
+    expect(query.text).toContain('(dr.category)::text = ANY($5::text[])');
+  }
+  expect(count.params).toEqual([13, 9, 3, 5, ['PLANNED']]);
+  expect(data.params).toEqual([...count.params, 20, 20]);
+  expect(result).toEqual({ data: [event], pagination: { page: 2, limit: 20, total: 21, totalPages: 2 } });
+});
+
+test('an invalid shift filter returns 400 before querying events', async () => {
+  await expect(svc.getEvents({ company_id: 13, shift_id: '2147483648' })).rejects.toMatchObject({ status: 400 });
+  expect(mockDb.calls()).toHaveLength(0);
+});
+
 test('editing trims values, normalizes code/category and only updates the caller\'s active reason', async () => {
   const edited = { id: 25, company_id: 4, code: 'TEA', name: 'Tea break', category: 'PLANNED', is_active: true };
   mockDb.queueResponse({ rows: [edited], rowCount: 1 });
