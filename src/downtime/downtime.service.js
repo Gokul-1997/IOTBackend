@@ -3,8 +3,9 @@ const { pagination } = require('../lib/pagination');
 const valid = require('../lib/work-validation');
 const { ownedOrThrow } = require('../lib/tenant');
 const { addMachinePlantScope, idOrNull } = require('../lib/plant-scope');
-const { tableQuery } = require('../lib/table-query');
+const { tableQuery, listValues, BLANK } = require('../lib/table-query');
 const { machineOrder } = require('../lib/machine-order');
+const { shiftLabelSql } = require('../lib/shift-label');
 
 /* The company's own reason codes only (27 Nov 2026, the user: "default reason
    codes are not needed for every company — each creates what it needs"). The
@@ -116,10 +117,10 @@ exports.logEvent = async ({ company_id, machine_id, shift_id, downtime_reason_id
   return res.rows[0];
 };
 
-/* The Events table's header (lib/table-query.js, 29 Oct 2026): sort any
-   column; filter machine, reason, category and who entered it. */
+const sortMachine = dir => machineOrder('m.machine_serial_no', dir);
 const EVENT_TABLE = {
-  sort: { machine: dir => machineOrder('m.machine_serial_no', dir), reason: 'dr.name', category: 'dr.category',
+  sort: { machine: sortMachine, machine_id: sortMachine, shift_id: shiftLabelSql('s'),
+          reason: 'dr.name', category: 'dr.category',
           started: 'e.started_at', duration: 'e.duration_seconds', by: 'u.username' },
   filter: { machine: 'm.machine_serial_no', reason: 'dr.name', category: 'dr.category', by: 'u.username' },
   search: { machine: 'm.machine_serial_no', by: 'u.username' }
@@ -138,6 +139,8 @@ exports.getEvents = async (q) => {
   if (from_date)  { conditions.push(`e.started_at >= $${i++}`); params.push(from_date); }
   if (to_date)    { conditions.push(`e.started_at <= $${i++}`); params.push(to_date); }
   addMachinePlantScope(conditions, params, 'e', plant_id);
+  addEventColumnFilter(conditions, params, 'e.machine_id', q.f_machine_id, 'Machine');
+  addEventColumnFilter(conditions, params, 'e.shift_id', q.f_shift_id, 'Shift');
   const table = tableQuery(q, EVENT_TABLE, params);
   conditions.push(...table.where);
   i = params.length + 1;
@@ -149,10 +152,12 @@ exports.getEvents = async (q) => {
     db.query(`SELECT COUNT(*) FROM downtime_events e JOIN machines m ON m.id = e.machine_id
                LEFT JOIN downtime_reasons dr ON dr.id = e.downtime_reason_id LEFT JOIN users u ON u.id = e.entered_by ${where}`, params),
     db.query(
-      `SELECT e.*, m.machine_serial_no, dr.name as reason_name, dr.category,
+      `SELECT e.*, m.machine_serial_no, ${shiftLabelSql('s')} AS shift_name,
+              dr.name as reason_name, dr.category,
               u.username as entered_by_name
        FROM downtime_events e
        JOIN machines m ON m.id = e.machine_id
+       LEFT JOIN shifts s ON s.id = e.shift_id AND s.company_id = e.company_id
        LEFT JOIN downtime_reasons dr ON dr.id = e.downtime_reason_id
        LEFT JOIN users u ON u.id = e.entered_by
        ${where}
@@ -174,6 +179,20 @@ function eventFilterId(value, label) {
     throw { status: 400, message: `${label} id is not valid` };
   }
   return id;
+}
+
+/** Keep integer columns comparable as integers so machine lookups can use their index. */
+function addEventColumnFilter(conditions, params, column, raw, label) {
+  const selected = listValues(raw, label);
+  if (!selected) return;
+  const ids = selected.filter(value => value !== BLANK).map(value => eventFilterId(value, label));
+  const matches = [];
+  if (ids.length) {
+    params.push(ids);
+    matches.push(`${column} = ANY($${params.length}::int[])`);
+  }
+  if (selected.includes(BLANK)) matches.push(`${column} IS NULL`);
+  conditions.push(`(${matches.join(' OR ')})`);
 }
 
 // The last 7 days unless the caller names dates. The defaults are SQL, not

@@ -91,6 +91,25 @@ test('an invalid shift filter returns 400 before querying events', async () => {
   expect(mockDb.calls()).toHaveLength(0);
 });
 
+test('header filters support multiple IDs and unassigned shifts before counting and paging', async () => {
+  const event = { id: 100, machine_id: 9, shift_id: 3, shift_name: 'Night Shift' };
+  mockDb.queueResponse({ rows: [{ count: '21' }] }, { rows: [event] });
+  const result = await svc.getEvents({
+    company_id: 13, plant_id: 5, f_machine_id: '8,9', f_shift_id: '3,__blank__', page: 2, sort: 'shift_id'
+  });
+  const [count, data] = mockDb.calls();
+  for (const query of [count, data]) {
+    expect(query.text).toContain('scoped_machine.plant_id = $2');
+    expect(query.text).toContain('(e.machine_id = ANY($3::int[]))');
+    expect(query.text).toContain('(e.shift_id = ANY($4::int[]) OR e.shift_id IS NULL)');
+  }
+  expect(count.params).toEqual([13, 5, [8, 9], [3]]);
+  expect(data.params).toEqual([...count.params, 20, 20]);
+  expect(data.text).toContain('LEFT JOIN shifts s ON s.id = e.shift_id AND s.company_id = e.company_id');
+  expect(result.data).toEqual([event]);
+  expect(result.pagination.totalPages).toBe(2);
+});
+
 test('editing trims values, normalizes code/category and only updates the caller\'s active reason', async () => {
   const edited = { id: 25, company_id: 4, code: 'TEA', name: 'Tea break', category: 'PLANNED', is_active: true };
   mockDb.queueResponse({ rows: [edited], rowCount: 1 });
