@@ -36,13 +36,15 @@ The bell (top right) holds notifications; your name opens Profile, Settings and 
     text: `- OEE = availability × performance × quality.
 - Availability: run time against planned time. Performance: parts made against what the cycle time allows. Quality: good parts against all parts made.
 - Performance needs a cycle time: set the part's cycle time (Master → Component / Job) and the machine's current job. Without it OEE cannot be worked out and shows as not available.
-- Quality uses the rejected parts entered on Analytics → Quality.`
+- Quality uses the rejected and rework parts entered on the Quality page.`
   },
   {
     id: 'quality', title: 'Entering rejected and rework parts',
     keywords: 'quality reject rejected rework scrap defect enter parts bad good',
-    text: `- Analytics → Quality: choose the machine, shift and date, then enter the rejected and rework parts.
-- Each reason gets its own line with its own quantity (for example 2 rejected for "hole oversize" and 1 for "does not fit"); use "Add a reason" for another.
+    text: `- Quality (in the top menu): choose the machine, shift and date, then use Edit on the Rejected or the Rework card; each opens its own window.
+- Each reason gets its own line with its own quantity and the reason in words (for example 2 rejected for "hole oversize" and 1 for "does not fit"); use "Add a reject reason" or "Add a rework reason" for another.
+- When two or more components ran in the shift, each line says which component its parts were.
+- Rejected and rework parts together can never be more than were made: no more than the shift made, and for one component no more than its jobs made (the parts shown for each job on the Shift Timeline). A shift that has not started, or made nothing, takes none.
 - Rejected parts lower the quality part of OEE for that machine and shift.`
   },
   {

@@ -328,6 +328,59 @@ describe('jobs on the timeline', () => {
 });
 
 /*
+ * What one shift made, and each job's part of it — for the Quality page,
+ * which holds a component's rejected and rework parts to what it made
+ * (10 Dec 2026). The same split as the jobs table on the bar.
+ */
+describe('shiftParts', () => {
+  const shiftRow = { id: 5, start_time: '08:00:00', end_time: '20:00:00' };
+  const job = (id, component_id, from, to) => ({ id, component_id, from_ms: String(from), to_ms: to === null ? null : String(to),
+    is_active: to === null, part_name: `Part ${id}`, part_number: null, operation_number: null, standard_seconds: 60 });
+  function given({ shift = [shiftRow], jobs = [], hours = [], now = T('11:00') } = {}) {
+    mockDb.queueResponse({ rows: shift },
+      { rows: [{ t: String(T('08:00')), st: 'RUNNING', prev_t: null }] }, { rows: [{ last: String(now - 5 * S) }] },
+      { rows: jobs }, { rows: hours });
+  }
+  const args = (now = T('11:00')) => ({ machineId: 25, companyId: 4, shiftId: 5, date: '2026-09-24', nowMs: now });
+
+  test('the parts of each job, with its component; the jobs and the rest add up to the shift\'s output', async () => {
+    given({
+      jobs: [job(7, '31', T('06:00'), T('09:30')), job(8, '32', T('09:30'), null)],
+      hours: [{ h: String(T('08:00')), produced: 40 }, { h: String(T('09:00')), produced: 30 }, { h: String(T('10:00')), produced: 25 }]
+    });
+    const made = await tl.shiftParts(args());
+    expect(made).toMatchObject({ started: true, live: true, start: T('08:00'), end: T('20:00'), total: 95, without_job: 0 });
+    expect(made.jobs.map(j => [j.component_id, j.parts])).toEqual([[31, 55], [32, 40]]);
+    // this company's shift; the samples and jobs up to now; the output of the whole shift
+    expect(mockDb.calls()[0].params).toEqual([5, 4]);
+    const jobs = mockDb.calls().find(c => /FROM machine_current_job/.test(c.text));
+    expect(jobs.params).toEqual([4, 25, new Date(T('08:00')), new Date(T('11:00'))]);
+    const hours = mockDb.calls().find(c => /FROM production_hourly/.test(c.text));
+    expect(hours.params).toEqual([4, 25, new Date(T('08:00')), new Date(T('20:00')), 5]);
+  });
+
+  test('output in an hour past now (a controller clock ahead) still counts, with no job', async () => {
+    given({ jobs: [job(7, '31', T('08:00'), null)],
+      hours: [{ h: String(T('10:00')), produced: 20 }, { h: String(T('11:00')), produced: 3 }] });
+    const made = await tl.shiftParts(args());
+    expect(made).toMatchObject({ total: 23, without_job: 3 });
+    expect(made.jobs.map(j => j.parts)).toEqual([20]);
+  });
+
+  test('a shift not started yet made nothing, and no samples are read', async () => {
+    given();
+    const made = await tl.shiftParts(args(T('07:00')));
+    expect(made).toMatchObject({ started: false, live: false, total: 0, without_job: 0, jobs: [] });
+    expect(mockDb.calls()).toHaveLength(1);
+  });
+
+  test('a shift that is not this company\'s is not found', async () => {
+    given({ shift: [] });
+    await expect(tl.shiftParts(args())).rejects.toMatchObject({ status: 404, message: 'Shift not found' });
+  });
+});
+
+/*
  * The same bar on the Charts page for any shift on any date, or the whole
  * production day (8 Dec 2026).
  */

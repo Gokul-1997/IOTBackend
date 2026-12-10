@@ -1,7 +1,9 @@
+const crypto = require("crypto");
 const db = require("../db");
 const { ownedOrThrow } = require("../lib/tenant");
 const historical = require("../lib/historical-production");
 const { plantSql } = require("../lib/read-scope");
+const timeline = require("../dashboard/timeline.service");
 
 function qualityDate(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
@@ -42,7 +44,8 @@ const SUGGESTION_DAYS = 180;
 const MAX_SUGGESTIONS = 25;
 
 const badRequest = message => Object.assign(new Error(message), { status: 400 });
-const cleanReason = value => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '') || null;
+// control characters (a pasted tab or line feed) read as spaces
+const cleanReason = value => (typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f\s]+/g, ' ').trim() : '') || null;
 const reasonKey = reason => (reason || '').toLocaleLowerCase('en-IN');
 const text = value => (typeof value === 'string' && value.trim() ? value.trim() : null);
 const idOf = value => (value === null || value === undefined ? null : Number(value));
@@ -138,9 +141,11 @@ function parseKind(value) {
   return kind;
 }
 
-/** The lines as sent: an array of { kind: 'REJECT' | 'REWORK', qty, reason, component_id? }. */
+/** The lines as sent: an array of { kind: 'REJECT' | 'REWORK', qty, reason, component_id? }.
+ *  Each keeps `pos`, its place among the lines of its kind, for messages. */
 function parseLines(value) {
   if (!Array.isArray(value)) throw badRequest('Reason lines must be a list.');
+  const seen = { REJECT: 0, REWORK: 0 };
   const lines = value.map((line, k) => {
     const at = `Line ${k + 1}`;
     if (!line || typeof line !== 'object' || Array.isArray(line)) throw badRequest(`${at} must have a type, a quantity and a reason.`);
@@ -158,7 +163,8 @@ function parseLines(value) {
       if (!Number.isSafeInteger(id) || id < 1) throw badRequest(`${at}: the component is not valid.`);
       component_id = id;
     }
-    return { kind, qty, reason: cleanReason(line.reason), component_id, component_name: null };
+    seen[kind] += 1;
+    return { kind, qty, reason: cleanReason(line.reason), component_id, component_name: null, pos: seen[kind] };
   });
   for (const kind of Object.keys(KINDS)) {
     if (lines.filter(l => l.kind === kind).length > MAX_LINES_PER_KIND) {
@@ -201,6 +207,128 @@ async function reasonSuggestions(companyId) {
     out[list].push(reason);
   }
   return out;
+}
+
+// ─────────────────────────────────────────────────────────────
+// The checks a save is held to (10 Dec 2026, the user: "for one component,
+// only as many rejected and rework parts as it made — equal or below — each
+// with its reason; and any other strong validation that is missing").
+// ─────────────────────────────────────────────────────────────
+const KIND_WORDS = { REJECT: 'Rejected', REWORK: 'Rework' };
+
+/** Why a line's reason cannot be saved, or null: every line says what was
+ *  wrong with its parts, in words — not a dash or a number. */
+function reasonProblem(reason) {
+  if (!reason) return 'enter the reason for these parts.';
+  if (reason.length < 2 || !/\p{L}/u.test(reason)) return 'write the reason in words, e.g. "Hole oversize".';
+  return null;
+}
+
+/** Every line being saved has a reason worth keeping. */
+function requireReasons(lines) {
+  for (const line of lines) {
+    const problem = reasonProblem(line.reason);
+    if (problem) throw badRequest(`${KIND_WORDS[line.kind]} line ${line.pos || 1}: ${problem}`);
+  }
+}
+
+/**
+ * A fingerprint of the saved lines of one kind. A dialog sends back the one
+ * it opened on; a save over lines someone changed since then is refused
+ * rather than quietly undoing that person's work.
+ */
+function kindVersion(rows, kind) {
+  const col = KINDS[kind];
+  const mine = rows.filter(row => Number(row[col.qty]) > 0)
+    .map(row => [Number(row.id), Math.round(Number(row[col.qty])), cleanReason(row[col.reason]), idOf(row.component_id)])
+    .sort((a, b) => a[0] - b[0]);
+  return crypto.createHash('sha256').update(JSON.stringify(mine)).digest('hex').slice(0, 16);
+}
+
+function parseVersion(value) {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value !== 'string' || !/^[0-9a-f]{16}$/.test(value)) {
+    throw badRequest('These lines came from a page that is out of date. Reload the page and try again.');
+  }
+  return value;
+}
+
+/**
+ * What the machine made in the shift: in all, by the component of each job
+ * that ran, and with no job on record — the Shift Timeline's own split. A
+ * job whose component has since been deleted counts with no job: its parts
+ * are no longer any component's.
+ */
+async function madeInShift({ company_id, machine_id, shift_id, date }) {
+  const made = await timeline.shiftParts({ machineId: Number(machine_id), companyId: company_id, shiftId: Number(shift_id), date });
+  const byComponent = new Map();
+  let withoutJob = made.without_job;
+  for (const job of made.jobs) {
+    if (job.component_id === null || job.component_id === undefined) withoutJob += job.parts;
+    else byComponent.set(job.component_id, (byComponent.get(job.component_id) || 0) + job.parts);
+  }
+  return { started: made.started, live: made.live, total: made.total, without_job: withoutJob, byComponent };
+}
+
+/**
+ * The first limit the lines break, or null. Rejected and rework parts are
+ * parts that were made: in all, no more than the shift made; for one
+ * component, no more than its jobs made; for components with no job in the
+ * shift, together no more than what was made with no job on record. A line
+ * whose component is not specified counts toward the shift's limit alone.
+ *
+ * A limit already broken before this save (the output corrected since, or
+ * lines saved before these checks) stops only a save that makes it worse:
+ * the save that mends it must always go through.
+ */
+function overLimit(all, before, made) {
+  const count = (lines, test) => lines.reduce((n, l) => n + (test(l) ? l.qty : 0), 0);
+  const broken = (test, limit) => {
+    const entered = count(all, test);
+    return entered > limit && entered > count(before, test) ? entered : null;
+  };
+  const any = () => true;
+  if (!made.started || made.total <= 0) {
+    const entered = broken(any, 0);
+    return entered === null ? null : { scope: made.started ? 'nothing_made' : 'not_started', limit: 0, entered };
+  }
+  for (const [id, limit] of made.byComponent) {
+    const entered = broken(l => l.component_id === id, limit);
+    if (entered !== null) return { scope: 'component', component_id: id, limit, entered };
+  }
+  const offJob = l => l.component_id !== null && l.component_id !== undefined && !made.byComponent.has(l.component_id);
+  const offJobEntered = broken(offJob, made.without_job);
+  if (offJobEntered !== null) {
+    return { scope: 'no_job', component_ids: [...new Set(all.filter(offJob).map(l => l.component_id))],
+             limit: made.without_job, entered: offJobEntered };
+  }
+  const total = broken(any, made.total);
+  return total === null ? null : { scope: 'shift', limit: made.total, entered: total };
+}
+
+const partsWord = n => `${n} ${n === 1 ? 'part' : 'parts'}`;
+
+/** The limit broken, in words, with its figures. */
+function limitMessage(problem, { nameOf, live, reject, rework }) {
+  const made = live ? 'made so far in this shift' : 'made in this shift';
+  switch (problem.scope) {
+    case 'not_started':
+      return 'This shift has not started yet: rejected and rework parts can be recorded once it has made parts.';
+    case 'nothing_made':
+      return 'No parts are recorded as made on this machine in this shift, so none can be rejected or reworked. '
+        + 'If parts were made, check that the machine is connected and counting its parts.';
+    case 'component':
+      return `${nameOf(problem.component_id)}: ${problem.entered} rejected and rework parts, but only ${problem.limit} ${problem.limit === 1 ? 'was' : 'were'} ${made}.`;
+    case 'no_job': {
+      const who = problem.component_ids.map(nameOf).join(', ');
+      const it = problem.component_ids.length === 1 ? 'it' : 'them';
+      return problem.limit > 0
+        ? `${who}: no job was started for ${it} in this shift. Only the ${partsWord(problem.limit)} made with no job on record can be rejected or reworked for ${it} — ${problem.entered} entered.`
+        : `${who}: no job was started for ${it} in this shift, so no parts of ${it} are on record. Choose the component that ran.`;
+    }
+    default:
+      return `Rejected (${reject}) and rework (${rework}) parts together are ${reject + rework}, but only ${partsWord(problem.limit)} ${problem.limit === 1 ? 'was' : 'were'} ${made}.`;
+  }
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -281,6 +409,16 @@ exports.getQualityDashboardService = async ({ company_id, machine_id, shift_id, 
   const named = new Map(components.map(c => [c.id, c.name]));
   const lines = linesOf(qRows).map(l => ({ ...l, component_name: named.get(l.component_id) ?? l.component_name }));
 
+  // 7. What the machine made in the shift, and each component of it: the
+  //    limits a save is held to (10 Dec 2026). If it cannot be read the page
+  //    still opens; a save then reads it again, and says so if it cannot.
+  let made = null;
+  try {
+    made = await madeInShift({ company_id, machine_id, shift_id, date });
+  } catch (error) {
+    console.error('Quality: the parts made in the shift could not be read', error);
+  }
+
   const reject   = qRows.reduce((sum, row) => sum + Math.max(0, Number(row.reject_qty) || 0), 0);
   const rework   = qRows.reduce((sum, row) => sum + Math.max(0, Number(row.rework_qty) || 0), 0);
   const accepted = Math.max(0, produced - reject - rework);
@@ -330,8 +468,14 @@ exports.getQualityDashboardService = async ({ company_id, machine_id, shift_id, 
       rework: joinReasons(lines, 'REWORK')
     },
     reason_suggestions: suggestions,
-    // what a line can be for; `ran`: the machine ran it in this shift
-    components,
+    // what a line can be for; `ran`: the machine ran it in this shift, and
+    // `made` the parts its jobs made in it (null: no job for it in the shift)
+    components: components.map(c => ({ ...c, made: made ? (made.byComponent.get(c.id) ?? (c.ran ? 0 : null)) : null })),
+    // the shift's parts: in all (the same as production.produced), and made
+    // with no job on record; null when they could not be read
+    made: made && { started: made.started, live: made.live, total: made.total, without_job: made.without_job },
+    // sent back with a save, so lines changed by someone else meanwhile are not overwritten
+    versions: { REJECT: kindVersion(qRows, 'REJECT'), REWORK: kindVersion(qRows, 'REWORK') },
     oee,
     hourly
   };
@@ -342,11 +486,15 @@ exports.getQualityDashboardService = async ({ company_id, machine_id, shift_id, 
 //
 // The lines sent replace the ones saved: what the dialog shows is what is
 // kept. With `kind` (8 Dec 2026: Rejected and Rework are separate dialogs)
-// only that kind's lines are replaced — the other kind's stay as saved, even
-// if someone changed them since this dialog opened. Without it every line is
-// replaced, as before. An older client still sends one total of each with one
-// reason; that is read as up to two lines, and a reason it leaves out keeps
-// the reasons already saved for those parts.
+// only that kind's lines are replaced — the other kind's stay as saved. With
+// `version` too (10 Dec 2026), the lines of that kind must still be the ones
+// the dialog opened on: someone else's save in between is not overwritten.
+// Without a kind every line is replaced, as before. An older client still
+// sends one total of each with one reason; that is read as up to two lines,
+// and a reason it leaves out keeps the reasons already saved for those parts.
+//
+// Every save is held to the parts made (10 Dec 2026): see overLimit. Every
+// line sent has its reason.
 // ─────────────────────────────────────────────────────────────
 exports.upsertQualityEntryService = async ({
   company_id,
@@ -355,6 +503,7 @@ exports.upsertQualityEntryService = async ({
   date,
   kind,
   lines,
+  version,
   reject_qty,
   rework_qty,
   rejection_reason,
@@ -371,12 +520,14 @@ exports.upsertQualityEntryService = async ({
   };
   const scope = parseKind(kind);
   if (scope && lines === undefined) throw badRequest('Send the reason lines to save rejected or rework parts on their own.');
+  const expected = parseVersion(version);
   let sent = null;
   let totals = null;
   if (lines !== undefined) {
     sent = parseLines(lines);
     // the other kind's lines may come along (for an API that replaces both): they are not changed here
     if (scope) sent = sent.filter(l => l.kind === scope);
+    requireReasons(sent);
   } else {
     reject_qty = Number(reject_qty);
     rework_qty = Number(rework_qty);
@@ -388,6 +539,19 @@ exports.upsertQualityEntryService = async ({
       REWORK: { qty: rework_qty, reason: reason(rework_reason, 'Rework reason') }
     };
   }
+
+  // What the shift made, read before the lock is taken: output only grows,
+  // so a part made meanwhile can only make room. The ids are checked first.
+  await ownedOrThrow(company_id, { machine_id, shift_id });
+  let made;
+  try {
+    made = await madeInShift({ company_id, machine_id, shift_id, date });
+  } catch (error) {
+    if (error.status) throw error;
+    console.error('Quality save: the parts made in the shift could not be read', error);
+    throw Object.assign(new Error('The parts made in this shift could not be checked just now. Try again in a minute.'), { status: 503 });
+  }
+
   const client = await db.connect();
   try {
     await client.query('BEGIN');
@@ -399,24 +563,6 @@ exports.upsertQualityEntryService = async ({
       [machine_id, company_id]
     );
     if (!machines.length) throw Object.assign(new Error('Machine not found'), { status: 404 });
-    // Include the first partial hour of a shift, with the same overlap rule as
-    // the historical dashboard. Never count another company's rollup rows.
-    const { rows: prodRows } = await client.query(
-      `SELECT COALESCE(SUM(produced_qty), 0) AS produced
-       FROM production_hourly ph
-       JOIN shifts s ON s.id = ph.shift_id AND s.company_id=$4
-       WHERE ph.company_id=$4 AND ph.machine_id = $1
-         AND ph.shift_id   = $2
-         AND ph.hour_start + INTERVAL '1 hour' > ($3::date + s.start_time) AT TIME ZONE 'Asia/Kolkata'
-         AND ph.hour_start <  (
-               CASE WHEN s.start_time >= s.end_time
-                    THEN ($3::date + INTERVAL '1 day' + s.end_time)
-                    ELSE ($3::date + s.end_time)
-               END
-             ) AT TIME ZONE 'Asia/Kolkata'`,
-      [machine_id, shift_id, date, company_id]
-    );
-    const produced = Number(prodRows[0]?.produced || 0);
 
     const { rows: existing } = await client.query(
       `SELECT id, reject_qty, rework_qty, rejection_reason, rework_reason, component_id, component_name FROM quality_entries
@@ -427,16 +573,21 @@ exports.upsertQualityEntryService = async ({
        FOR UPDATE`,
       [machine_id, shift_id, date]
     );
+    if (scope && expected && kindVersion(existing, scope) !== expected) {
+      throw Object.assign(new Error(`Someone else changed the ${scope === 'REJECT' ? 'rejected' : 'rework'} parts of this shift after you opened them. `
+        + 'Load the latest, then make your change again.'), { status: 409, code: 'QUALITY_CHANGED' });
+    }
     const before = linesOf(existing);
 
     // A component named on a line must be one of the machine's, or one it ran
     // in the shift, or the one the line was already saved for (it may since
     // have moved): never another machine's or company's. Its name is kept.
+    const names = new Map(before.filter(l => l.component_id !== null).map(l => [l.component_id, l.component_name]));
     const wanted = [...new Set((sent || []).map(l => l.component_id).filter(id => id !== null))];
     if (wanted.length) {
-      const names = new Map(before.filter(l => l.component_id !== null).map(l => [l.component_id, l.component_name]));
-      for (const c of await componentChoices(client, { company_id, machine_id, shift_id, date }, wanted)) names.set(c.id, c.name);
-      if (wanted.some(id => !names.has(id))) {
+      const known = new Set(names.keys());
+      for (const c of await componentChoices(client, { company_id, machine_id, shift_id, date }, wanted)) { names.set(c.id, c.name); known.add(c.id); }
+      if (wanted.some(id => !known.has(id))) {
         throw badRequest('A component chosen is not one of this machine\'s components. Reload the page and choose again.');
       }
       for (const l of sent) if (l.component_id !== null) l.component_name = (names.get(l.component_id) || '').slice(0, 255) || null;
@@ -447,10 +598,16 @@ exports.upsertQualityEntryService = async ({
     const all = scope ? [...before.filter(l => l.kind !== scope), ...keep] : keep;
     const reject = all.filter(l => l.kind === 'REJECT').reduce((n, l) => n + l.qty, 0);
     const rework = all.filter(l => l.kind === 'REWORK').reduce((n, l) => n + l.qty, 0);
-    if (produced > 0 && (reject + rework) > produced) {
-      const err = new Error(`Reject (${reject}) + Rework (${rework}) cannot exceed produced quantity (${produced})`);
-      err.status = 422;
-      throw err;
+    const problem = overLimit(all, before, made);
+    if (problem) {
+      // a component known only by a line saved without its name is looked up
+      const unnamed = (problem.component_ids || [problem.component_id]).filter(id => id && !names.get(id));
+      if (unnamed.length) {
+        for (const c of await componentChoices(client, { company_id, machine_id, shift_id, date }, unnamed)) names.set(c.id, c.name);
+      }
+      const nameOf = id => names.get(id) || 'A component';
+      throw Object.assign(new Error(limitMessage(problem, { nameOf, live: made.live, reject, rework })),
+        { status: 422, code: 'QUALITY_OVER_MADE', limit: problem });
     }
 
     // What goes: every saved row, or with a kind the rows of that kind. An
@@ -514,4 +671,5 @@ function fromTotals(totals, saved) {
   return mergeLines(out);
 }
 
-exports._internal = { linesOf, parseLines, parseKind, mergeLines, fromTotals, joinReasons, componentChoices };
+exports._internal = { linesOf, parseLines, parseKind, mergeLines, fromTotals, joinReasons, componentChoices,
+  reasonProblem, kindVersion, overLimit, limitMessage, madeInShift };

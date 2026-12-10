@@ -22,7 +22,7 @@ const text = v => (typeof v === 'string' && v.trim() ? v.trim() : null);
  */
 async function jobRuns(machineId, companyId, start, upto) {
   const { rows } = await db.query(`
-    SELECT j.id,
+    SELECT j.id, j.component_id,
            (EXTRACT(EPOCH FROM j.started_at) * 1000)::bigint AS from_ms,
            (EXTRACT(EPOCH FROM j.ended_at) * 1000)::bigint AS to_ms,
            j.is_active,
@@ -47,6 +47,8 @@ function placeJobs(rows, start, upto) {
     const seconds = Number(r.standard_seconds);
     return {
       id: Number(r.id),
+      // the component the job was started for; null once that component is deleted
+      component_id: r.component_id === null || r.component_id === undefined ? null : Number(r.component_id),
       from: Math.max(Number(r.from_ms), start),
       to: Math.min(open ? upto : Number(r.to_ms), upto),
       open,

@@ -258,16 +258,9 @@ const shiftOut = ({ shift, start, end }) => ({
   start, end, break_minutes: shift.break_minutes
 });
 
-/**
- * The bar for one machine over [start, end), drawn up to now: its periods,
- * the breaks of the shifts it covers, the reasons booked, the jobs that ran
- * and what each made. `instances`: the shifts in the window, each placed
- * ({ shift, start, end }); `shiftId` narrows the output read to one shift.
- */
-async function draw(id, companyId, { start, end, nowMs, instances, shiftId }) {
-  const upto = Math.min(nowMs, end);
-
-  const [changes, last, breakSet, reasons, jobs, hours] = await Promise.all([
+/** The machine's Running / Idle / Alarm / Off periods over [start, upto]. */
+async function stateSegments(id, start, upto) {
+  const [changes, last] = await Promise.all([
     db.query(`
       WITH s AS (
         SELECT received_at AS t,
@@ -290,15 +283,28 @@ async function draw(id, companyId, { start, end, nowMs, instances, shiftId }) {
       SELECT (EXTRACT(EPOCH FROM MAX(received_at)) * 1000)::bigint AS last
         FROM telemetry_raw
        WHERE machine_id = $1 AND received_at >= $2 AND received_at <= $3`,
-      [id, new Date(start), new Date(upto)]),
+      [id, new Date(start), new Date(upto)])
+  ]);
+  const rows = changes.rows.map(r => ({ t: Number(r.t), st: r.st, prev_t: r.prev_t === null ? null : Number(r.prev_t) }));
+  return buildSegments(rows, Number(last.rows[0]?.last) || start, start, upto);
+}
+
+/**
+ * The bar for one machine over [start, end), drawn up to now: its periods,
+ * the breaks of the shifts it covers, the reasons booked, the jobs that ran
+ * and what each made. `instances`: the shifts in the window, each placed
+ * ({ shift, start, end }); `shiftId` narrows the output read to one shift.
+ */
+async function draw(id, companyId, { start, end, nowMs, instances, shiftId }) {
+  const upto = Math.min(nowMs, end);
+
+  const [segments, breakSet, reasons, jobs, hours] = await Promise.all([
+    stateSegments(id, start, upto),
     breakRows(instances.map(i => i.shift.id), companyId),
     reasonsFor(id, companyId, start, upto),
     jobRuns(id, companyId, start, upto),
     producedHours(id, companyId, start, upto, shiftId)
   ]);
-
-  const rows = changes.rows.map(r => ({ t: Number(r.t), st: r.st, prev_t: r.prev_t === null ? null : Number(r.prev_t) }));
-  const segments = buildSegments(rows, Number(last.rows[0]?.last) || start, start, upto);
 
   const breaks = instances
     .flatMap(i => placeBreaks(i.shift, breakSet.rows, i.start))
@@ -390,6 +396,35 @@ exports.historyTimeline = async ({ machineId, companyId, date, shiftId, nowMs = 
   }
   return { ...head, live: nowMs < end, upcoming: false,
            ...(await draw(id, companyId, { start, end, nowMs, instances, shiftId: sid })) };
+};
+
+/**
+ * What a machine made in one shift on `date`, and how much of it each job
+ * made — the same split the Shift Timeline's jobs table shows (8 Dec 2026),
+ * so the Quality page holds rejects to the figures people see there (10 Dec
+ * 2026, the user: "for one component, only as many rejected and rework parts
+ * as it made"). Every hour of the shift's recorded output is counted, so
+ * `total` is the Quality page's own "produced"; `without_job` is what was
+ * made while no job was on record. A shift not started yet has made nothing.
+ */
+exports.shiftParts = async ({ machineId, companyId, shiftId, date, nowMs = Date.now() }) => {
+  const { rows } = await db.query(`
+    SELECT id, start_time, end_time
+      FROM shifts
+     WHERE id = $1 AND company_id = $2${sharedEntityPlantSql('shifts')}`, [shiftId, companyId]);
+  if (!rows.length) throw httpError('Shift not found', 404);
+  const { start, end } = shiftOn(rows[0], date);
+  const upto = Math.min(nowMs, end);
+  if (upto <= start) return { started: false, live: false, start, end, total: 0, without_job: 0, jobs: [] };
+
+  const [segments, jobs, hours] = await Promise.all([
+    stateSegments(machineId, start, upto),
+    jobRuns(machineId, companyId, start, upto),
+    // the whole shift's hours, as the Quality page sums them; any past now is made with no job
+    producedHours(machineId, companyId, start, end, rows[0].id)
+  ]);
+  const made = jobParts(jobs, hours, segments, start, upto);
+  return { started: true, live: nowMs < end, start, end, total: made.total, without_job: made.without_job, jobs: made.jobs };
 };
 
 exports._internal = { buildSegments, shiftWindow, shiftOn, placeBreaks, reasonTotals, union, joinRepeats };

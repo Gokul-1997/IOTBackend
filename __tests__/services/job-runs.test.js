@@ -23,9 +23,14 @@ describe('placing the jobs on the stretch', () => {
   test('clipped to the stretch, in the order they ran; one still on runs to now', () => {
     const jobs = placeJobs([row(1, T('06:00'), T('10:00')), row(2, T('10:05'), null)], start, upto);
     expect(jobs).toEqual([
-      { id: 1, from: start, to: T('10:00'), open: false, part_name: 'Part 1', part_number: 'P-1', operation_number: '20', standard_seconds: 60 },
-      { id: 2, from: T('10:05'), to: upto, open: true, part_name: 'Part 2', part_number: 'P-2', operation_number: '20', standard_seconds: 60 }
+      { id: 1, component_id: null, from: start, to: T('10:00'), open: false, part_name: 'Part 1', part_number: 'P-1', operation_number: '20', standard_seconds: 60 },
+      { id: 2, component_id: null, from: T('10:05'), to: upto, open: true, part_name: 'Part 2', part_number: 'P-2', operation_number: '20', standard_seconds: 60 }
     ]);
+  });
+
+  test('each job keeps the component it was started for (the Quality page holds rejects to it)', () => {
+    const [j] = placeJobs([row(1, start, null, { component_id: '31' })], start, upto);
+    expect(j.component_id).toBe(31);
   });
 
   test('a job started back-dated over the one before cuts that one short', () => {

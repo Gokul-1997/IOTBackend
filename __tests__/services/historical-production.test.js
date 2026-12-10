@@ -1,7 +1,11 @@
 jest.mock('../../src/db', () => require('../helpers/mockDb').mockDb);
+// what the shift made (10 Dec 2026) is the Shift Timeline's own count, read through it
+// for that one shift window — its reads are tested in machine.timeline.test.js
+jest.mock('../../src/dashboard/timeline.service', () => ({ shiftParts: jest.fn() }));
 const { mockDb, resetDb } = require('../helpers/mockDb');
 const { metrics } = require('../../src/lib/historical-production');
 const quality = require('../../src/quality/quality.service');
+const timeline = require('../../src/dashboard/timeline.service');
 beforeEach(() => resetDb());
 test('mixed historical jobs combine ideal work, rather than applying today’s one cycle to all past parts', () => {
   const rows = [{ produced_qty: 10, run_seconds: 600, cycle_time_seconds: 30 }, { produced_qty: 20, run_seconds: 1200, cycle_time_seconds: 60 }];
@@ -17,6 +21,7 @@ test('quality GET uses six bounded reads and never assigns cumulative rejects to
     { rows: [{ id: 1, reject_qty: 2, rework_qty: 0 }] },
     { rows: [] },      // the reasons used lately, to pick from
     { rows: [] });     // the components that ran in the shift (8 Dec 2026), to say which a line is for
+  timeline.shiftParts.mockResolvedValue({ started: true, live: false, total: 10, without_job: 10, jobs: [] });
   const result = await quality.getQualityDashboardService({ company_id: 1, machine_id: 7, shift_id: 5, date: '2026-10-13' });
   expect(result.oee.performance).toBe(50);
   expect(result.hourly[0]).toMatchObject({ reject: null, accepted: null, quality: null, oee: null, measurement_basis: 'HOURLY_QUALITY_NOT_MEASURED' });
@@ -24,4 +29,8 @@ test('quality GET uses six bounded reads and never assigns cumulative rejects to
   expect(mockDb.calls().every(c => !/INSERT|UPDATE|DELETE/.test(c.text))).toBe(true);
   // the component list is bounded too
   expect(mockDb.calls()[5].text).toMatch(/LIMIT 300/);
+  // and the parts made are read once, for this machine, shift and day only
+  expect(timeline.shiftParts).toHaveBeenCalledTimes(1);
+  expect(timeline.shiftParts).toHaveBeenCalledWith({ machineId: 7, companyId: 1, shiftId: 5, date: '2026-10-13' });
+  expect(result.made).toEqual({ started: true, live: false, total: 10, without_job: 10 });
 });

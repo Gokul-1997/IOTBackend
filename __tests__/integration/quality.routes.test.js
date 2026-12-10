@@ -36,7 +36,11 @@ const request    = require('supertest');
 const { mockDb, resetDb } = require('../helpers/mockDb');
 const { buildApp, fakeUser } = require('../helpers/testApp');
 
-beforeEach(() => resetDb());
+/** What the shift made — the Shift Timeline's split, tested on its own: `total` parts, none on a job. */
+const shiftParts = jest.fn();
+const made = (total = 10) => shiftParts.mockResolvedValue({ started: true, live: false, total, without_job: total, jobs: [] });
+
+beforeEach(() => { resetDb(); shiftParts.mockReset(); made(); });
 
 // ─── helpers ────────────────────────────────────────────────────────────────
 
@@ -52,6 +56,7 @@ function makeApp(user = fakeUser(), grants = ['page:quality', 'page:quality:view
   jest.doMock('../../src/middleware/auth.middleware', () =>
     (req, _res, next) => { req.user = user; next(); });
   jest.doMock('../../src/db', () => mockDb);
+  jest.doMock('../../src/dashboard/timeline.service', () => ({ shiftParts }));
   const router = require('../../src/quality/quality.routes');
   require('../../src/redis').set(`company_grants:${user.company_id}`, JSON.stringify(grants), 'EX', 60);
   return buildApp({ mountPath: '/api/quality', router });
@@ -86,11 +91,11 @@ function queueDashboard({ produced = 10, runSec = 1800, reject = 0, rework = 0 }
   );
 }
 
-/** BEGIN, the machine lock, the shift's output and the lines saved before;
- *  the writes and COMMIT are answered by the empty queue. */
+/** What the shift made, then BEGIN, the machine lock and the lines saved
+ *  before; the writes and COMMIT are answered by the empty queue. */
 function queueUpsert({ produced = 10, existingId = null } = {}) {
+  made(produced);
   mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }], rowCount: 1 }); // BEGIN + authorized machine lock
-  mockDb.queueResponse({ rows: [{ produced }] });
   mockDb.queueResponse(existingId ? { rows: [{ id: existingId, reject_qty: 1, rework_qty: 0 }] } : { rows: [] });
 }
 
@@ -227,14 +232,17 @@ describe('POST /api/quality/entry', () => {
   });
 
   test('TC-QE-04 422 when reject+rework > produced', async () => {
-    mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }], rowCount: 1 }, { rows: [{ produced: 5 }] }); // produced = 5
+    made(5);
+    mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }], rowCount: 1 });
 
     const res = await request(makeApp())
       .post('/api/quality/entry')
       .send({ ...VALID_BODY, reject_qty: 4, rework_qty: 3 }); // 7 > 5
 
     expect(res.status).toBe(422);
-    expect(res.body.message).toMatch(/exceed/i);
+    expect(res.body).toMatchObject({ success: false, code: 'QUALITY_OVER_MADE',
+      message: 'Rejected (4) and rework (3) parts together are 7, but only 5 parts were made in this shift.',
+      limit: { scope: 'shift', limit: 5, entered: 7 } });
   });
 
   test('TC-QE-05 200 with action:created on first entry', async () => {
@@ -337,7 +345,7 @@ describe('POST /api/quality/entry', () => {
   });
 
   test('reason lines, each with its own quantity, replace the rows saved before', async () => {
-    mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }] }, { rows: [{ produced: 10 }] },
+    mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }] },
       { rows: [{ id: 1, reject_qty: 4, rework_qty: 0 }, { id: 2, reject_qty: 1, rework_qty: 0 }] });
     const res = await request(makeApp()).post('/api/quality/entry').send({
       machine_id: 23, shift_id: 5, date: '2026-05-06',
@@ -355,7 +363,7 @@ describe('POST /api/quality/entry', () => {
   });
 
   test('the Rework dialog saves only rework lines, for the component chosen', async () => {
-    mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }] }, { rows: [{ produced: 10 }] },
+    mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }] },
       { rows: [{ id: 1, reject_qty: 4, rework_qty: 0 }, { id: 2, reject_qty: 0, rework_qty: 1 }] },
       { rows: [{ id: 31, part_name: 'Gear housing', part_number: '45-221', operation_number: '20', ran: true }] });
     const res = await request(makeApp()).post('/api/quality/entry').send({
@@ -376,6 +384,33 @@ describe('POST /api/quality/entry', () => {
     const res = await request(makeApp()).post('/api/quality/entry').send({ machine_id: 23, shift_id: 5, date: '2026-05-06', ...extra });
     expect(res.status).toBe(400);
     expect(JSON.stringify(res.body)).toMatch(message);
+    expect(mockDb.connect).not.toHaveBeenCalled();
+  });
+
+  test('a line without its reason is a 400 that names the line', async () => {
+    const res = await request(makeApp()).post('/api/quality/entry').send({ machine_id: 23, shift_id: 5, date: '2026-05-06',
+      kind: 'REJECT', lines: [{ kind: 'REJECT', qty: 1, reason: 'Hole oversize' }, { kind: 'REJECT', qty: 1, reason: '' }] });
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe('Rejected line 2: enter the reason for these parts.');
+    expect(mockDb.connect).not.toHaveBeenCalled();
+  });
+
+  test('a save over lines someone else changed is a 409 with its code', async () => {
+    made(10);
+    mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }] }, { rows: [{ id: 1, reject_qty: 4, rework_qty: 0 }] });
+    const res = await request(makeApp()).post('/api/quality/entry').send({ machine_id: 23, shift_id: 5, date: '2026-05-06',
+      kind: 'REJECT', version: '0123456789abcdef', lines: [{ kind: 'REJECT', qty: 1, reason: 'Hole oversize' }] });
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ success: false, code: 'QUALITY_CHANGED' });
+    expect(mockDb.calls().some(c => /INSERT INTO quality_entries|DELETE FROM quality_entries/.test(c.text))).toBe(false);
+  });
+
+  test('the parts made could not be read: 503, and nothing is opened', async () => {
+    shiftParts.mockRejectedValue(new Error('statement timeout'));
+    const res = await request(makeApp()).post('/api/quality/entry').send({ machine_id: 23, shift_id: 5, date: '2026-05-06',
+      kind: 'REJECT', lines: [{ kind: 'REJECT', qty: 1, reason: 'Hole oversize' }] });
+    expect(res.status).toBe(503);
+    expect(res.body.message).toMatch(/could not be checked just now/);
     expect(mockDb.connect).not.toHaveBeenCalled();
   });
 

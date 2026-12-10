@@ -18,17 +18,27 @@
  *    TC-QU-02  replaces the lines saved for the same machine+shift+date
  *    TC-QU-03  stores shift_date on every line
  *    TC-QU-05  422 when reject+rework exceeds produced_qty
- *    TC-QU-06  skips produce validation when produced = 0 (no production data yet)
+ *    TC-QU-06  nothing made: no rejects or rework can be recorded (10 Dec 2026)
  *    TC-QU-07  returns { action: 'created' } on a first save
  *    TC-QU-08  returns { action: 'updated' } when lines were saved before
  */
 
 jest.mock('../../src/db', () => require('../helpers/mockDb').mockDb);
+// What the shift made and each job of it — the Shift Timeline's split, tested on its own
+jest.mock('../../src/dashboard/timeline.service', () => ({ shiftParts: jest.fn() }));
 
 const { mockDb, resetDb } = require('../helpers/mockDb');
+const timeline = require('../../src/dashboard/timeline.service');
 const quality = require('../../src/quality/quality.service');
 
-beforeEach(() => resetDb());
+/** The shift made `total` parts; `jobs` [{ component_id, parts }]; the rest with no job on record. */
+function made({ total = 10, jobs = [], started = true, live = false } = {}) {
+  const onJobs = jobs.reduce((n, j) => n + j.parts, 0);
+  timeline.shiftParts.mockReset();
+  timeline.shiftParts.mockResolvedValue({ started, live, total, without_job: total - onJobs, jobs });
+}
+
+beforeEach(() => { resetDb(); made(); });
 
 // ─── helpers ────────────────────────────────────────────────────────────────
 
@@ -243,11 +253,12 @@ const LINES_ARGS = {
   ]
 };
 
-/** BEGIN, the machine lock, the shift's output, the saved lines, then the
- *  writes and COMMIT (answered by the empty queue). */
-function queueUpsert({ produced = 10, existing = [] } = {}) {
+/** What the shift made (read before the transaction), then BEGIN, the
+ *  machine lock, the saved lines, then the writes and COMMIT (answered by
+ *  the empty queue). */
+function queueUpsert({ produced = 10, jobs = [], existing = [] } = {}) {
+  made({ total: produced, jobs });
   mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }], rowCount: 1 }); // BEGIN + authorized machine lock
-  mockDb.queueResponse({ rows: [{ produced }] });                          // produced_qty validation query
   mockDb.queueResponse({ rows: existing });                                // the lines saved before
 }
 const saved = (id, reject, rework, rejection_reason = null, rework_reason = null) =>
@@ -290,9 +301,9 @@ describe('upsertQualityEntryService', () => {
     queueUpsert();
     await quality.upsertQualityEntryService({ ...LINES_ARGS, lines: [
       { kind: 'REJECT', qty: 2, reason: 'Hole oversize' }, { kind: 'REJECT', qty: '1', reason: ' hole  OVERSIZE ' },
-      { kind: 'rework', qty: 1, reason: 'Hole oversize' }, { kind: 'REJECT', qty: 1 }
+      { kind: 'rework', qty: 1, reason: 'Hole oversize' }, { kind: 'REJECT', qty: 1, reason: 'Not fit' }
     ] });
-    expect(insertedLines()).toEqual([[3, 0, 'Hole oversize', null], [0, 1, null, 'Hole oversize'], [1, 0, null, null]]);
+    expect(insertedLines()).toEqual([[3, 0, 'Hole oversize', null], [0, 1, null, 'Hole oversize'], [1, 0, 'Not fit', null]]);
   });
 
   test('no lines clears the shift: the saved ones are removed, nothing inserted', async () => {
@@ -306,7 +317,8 @@ describe('upsertQualityEntryService', () => {
   test('the lines together may not exceed the parts made', async () => {
     queueUpsert({ produced: 5 });
     await expect(quality.upsertQualityEntryService(LINES_ARGS))
-      .rejects.toMatchObject({ status: 422, message: 'Reject (3) + Rework (3) cannot exceed produced quantity (5)' });
+      .rejects.toMatchObject({ status: 422, code: 'QUALITY_OVER_MADE',
+        message: 'Rejected (3) and rework (3) parts together are 6, but only 5 parts were made in this shift.' });
     expect(deleteOf()).toBeUndefined();
     expect(mockDb.calls().at(-1).text).toBe('ROLLBACK');
   });
@@ -357,16 +369,19 @@ describe('upsertQualityEntryService', () => {
 
     test('TC-QU-05 422 when reject+rework exceeds produced_qty', async () => {
       // produced = 5, reject = 4, rework = 3 → total 7 > 5
-      mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }], rowCount: 1 }, { rows: [{ produced: 5 }] });
+      made({ total: 5 });
+      mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }], rowCount: 1 });
       await expect(
         quality.upsertQualityEntryService({ ...UPSERT_ARGS, reject_qty: 4, rework_qty: 3 })
-      ).rejects.toMatchObject({ status: 422, message: expect.stringMatching(/exceed/i) });
+      ).rejects.toMatchObject({ status: 422, message: expect.stringMatching(/together are 7, but only 5 parts were made/) });
     });
 
-    test('TC-QU-06 skips produce validation when produced = 0', async () => {
+    test('TC-QU-06 nothing made: no rejects can be recorded, and nothing is written', async () => {
       queueUpsert({ produced: 0 });
-      const result = await quality.upsertQualityEntryService(UPSERT_ARGS);
-      expect(result.action).toBe('created');
+      await expect(quality.upsertQualityEntryService(UPSERT_ARGS)).rejects.toMatchObject({ status: 422,
+        message: expect.stringMatching(/^No parts are recorded as made on this machine in this shift, so none can be rejected or reworked\./) });
+      expect(insertOf()).toBeUndefined();
+      expect(mockDb.calls().at(-1).text).toBe('ROLLBACK');
     });
 
     test('TC-QU-09 reject_qty = 0, rework_qty = 0 clears the shift', async () => {
@@ -396,7 +411,7 @@ describe('upsertQualityEntryService', () => {
   });
 
   test('an insert failure rolls back and releases the checked-out client — the old lines stay', async () => {
-    mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }] }, { rows: [{ produced: 10 }] }, { rows: [saved(55, 1, 0)] },
+    mockDb.queueResponse({ rows: [] }, { rows: [{ id: 23 }] }, { rows: [saved(55, 1, 0)] },
       { rows: [], rowCount: 1 }, new Error('injected write failure'));
     await expect(quality.upsertQualityEntryService(LINES_ARGS)).rejects.toThrow('injected write failure');
     expect(mockDb.calls().at(-1).text).toBe('ROLLBACK');
@@ -421,6 +436,8 @@ describe('which component a line is for', () => {
   const component = (id, part_name, part_number, operation_number, ran) => ({ id, part_name, part_number, operation_number, ran });
 
   test('the dashboard lists the components that ran in the shift first, then the machine\'s others', async () => {
+    // the jobs of the shift: the gear housing made 6, the shaft 3, and 1 part with no job on record
+    made({ total: 10, jobs: [{ component_id: 31, parts: 6 }, { component_id: 32, parts: 3 }] });
     mockDb.queueResponse(
       { rows: [MACHINE_ROW] }, { rows: [SHIFT_ROW] },
       { rows: [{ hour_start: '2026-05-06T02:30:00Z', produced_qty: 10, run_seconds: 1800, idle_seconds: 0, cycle_time_seconds: 60, planned_seconds: 3600 }] },
@@ -434,10 +451,13 @@ describe('which component a line is for', () => {
                component(40, 'Cover', null, '10', false)] });
     const result = await quality.getQualityDashboardService(BASE_ARGS);
     expect(result.components).toEqual([
-      { id: 31, name: 'Gear housing', part_number: '45-221', operation_number: '20', ran: true },
-      { id: 32, name: 'SH-7', part_number: 'SH-7', operation_number: null, ran: true },
-      { id: 40, name: 'Cover', part_number: null, operation_number: '10', ran: false }
+      { id: 31, name: 'Gear housing', part_number: '45-221', operation_number: '20', ran: true, made: 6 },
+      { id: 32, name: 'SH-7', part_number: 'SH-7', operation_number: null, ran: true, made: 3 },
+      // no job for it in the shift: what it made is not on record
+      { id: 40, name: 'Cover', part_number: null, operation_number: '10', ran: false, made: null }
     ]);
+    expect(result.made).toEqual({ started: true, live: false, total: 10, without_job: 1 });
+    expect(timeline.shiftParts).toHaveBeenCalledWith({ machineId: 23, companyId: 4, shiftId: 5, date: '2026-05-06' });
     // a line says what its component is called now, or what it was called when saved
     expect(result.quality_lines).toEqual([
       { kind: 'REJECT', qty: 2, reason: 'Hole oversize', component_id: 31, component_name: 'Gear housing' },
@@ -446,7 +466,7 @@ describe('which component a line is for', () => {
     ]);
     expect(result.production).toMatchObject({ reject: 3, rework: 1 });
 
-    const q = mockDb.calls().at(-1);
+    const q = mockDb.calls().find(c => /WITH win AS/.test(c.text));
     expect(q.params).toEqual([4, 23, 5, '2026-05-06']);
     // the shift's own window, past midnight for a night shift, in plant time
     expect(q.text).toMatch(/CASE WHEN s\.start_time >= s\.end_time THEN \$4::date \+ INTERVAL '1 day' \+ s\.end_time/);
@@ -484,7 +504,7 @@ describe('which component a line is for', () => {
     queueUpsert({ existing: [saved(55, 2, 0, 'Old')] });
     mockDb.queueResponse({ rows: [] });                      // 77 is not among the machine's components
     await expect(quality.upsertQualityEntryService({ ...LINES_ARGS, kind: 'REJECT',
-      lines: [{ kind: 'REJECT', qty: 1, reason: 'x', component_id: 77 }] }))
+      lines: [{ kind: 'REJECT', qty: 1, reason: 'Burr', component_id: 77 }] }))
       .rejects.toMatchObject({ status: 400, message: expect.stringMatching(/not one of this machine's components/) });
     expect(deleteOf()).toBeUndefined();
     expect(insertOf()).toBeUndefined();
@@ -561,8 +581,8 @@ describe('saving rejected and rework parts in their own dialogs', () => {
   test('the other kind\'s saved parts count against what the shift made', async () => {
     queueUpsert({ produced: 8, existing: [saved(56, 0, 6, null, 'Burr')] });
     await expect(quality.upsertQualityEntryService({ ...LINES_ARGS, kind: 'REJECT',
-      lines: [{ kind: 'REJECT', qty: 3, reason: 'x' }] }))
-      .rejects.toMatchObject({ status: 422, message: 'Reject (3) + Rework (6) cannot exceed produced quantity (8)' });
+      lines: [{ kind: 'REJECT', qty: 3, reason: 'Hole oversize' }] }))
+      .rejects.toMatchObject({ status: 422, message: 'Rejected (3) and rework (6) parts together are 9, but only 8 parts were made in this shift.' });
     expect(deleteOf()).toBeUndefined();
     expect(mockDb.calls().at(-1).text).toBe('ROLLBACK');
   });
@@ -573,5 +593,225 @@ describe('saving rejected and rework parts in their own dialogs', () => {
   ])('%s is refused before connecting', async (_name, args, message) => {
     await expect(quality.upsertQualityEntryService({ ...LINES_ARGS, ...args })).rejects.toMatchObject({ status: 400, message: expect.stringMatching(message) });
     expect(mockDb.connect).not.toHaveBeenCalled();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The checks a save is held to (10 Dec 2026, the user: "for one component,
+// only as many rejected and rework parts as it made — equal or below — each
+// with its reason; and any other strong validation that is missing")
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('rejected and rework parts are parts that were made', () => {
+  // the shift made 20: 12 by the gear housing's job, 8 by the shaft's
+  const twoJobs = { produced: 20, jobs: [{ component_id: 31, parts: 12 }, { component_id: 32, parts: 8 }] };
+  const choices = { rows: [{ id: 31, part_name: 'Gear housing', part_number: '45-221', operation_number: '20', ran: true },
+                           { id: 32, part_name: 'Shaft', part_number: 'SH-7', operation_number: null, ran: true },
+                           { id: 40, part_name: 'Cover', part_number: null, operation_number: null, ran: false }] };
+  const line = (qty, component_id, reason = 'Hole oversize', kind = 'REJECT') => ({ kind, qty, reason, component_id });
+  const save = lines => quality.upsertQualityEntryService({ ...LINES_ARGS, kind: 'REJECT', lines });
+
+  test('a component may take as many as it made — equal is allowed', async () => {
+    queueUpsert(twoJobs);
+    mockDb.queueResponse(choices);
+    await save([line(10, 31), line(2, 31, 'Not fit'), line(8, 32)]);
+    expect(insertOf().params[4]).toEqual([10, 2, 8]);
+  });
+
+  test('one part more than a component made is refused with its name and figures, and nothing is written', async () => {
+    queueUpsert({ ...twoJobs, existing: [{ ...saved(56, 0, 2, null, 'Burr'), component_id: 32, component_name: 'Shaft' }] });
+    mockDb.queueResponse(choices);
+    // 7 rejected + the 2 rework saved = 9 of the shaft's 8
+    await expect(save([line(3, 31), line(7, 32)])).rejects.toMatchObject({
+      status: 422, code: 'QUALITY_OVER_MADE',
+      message: 'Shaft: 9 rejected and rework parts, but only 8 were made in this shift.',
+      limit: { scope: 'component', component_id: 32, limit: 8, entered: 9 }
+    });
+    expect(deleteOf()).toBeUndefined();
+    expect(insertOf()).toBeUndefined();
+    expect(mockDb.calls().at(-1).text).toBe('ROLLBACK');
+  });
+
+  test('a shift still running says "so far"', async () => {
+    queueUpsert(twoJobs);
+    timeline.shiftParts.mockResolvedValue({ started: true, live: true, total: 20, without_job: 0,
+      jobs: [{ component_id: 31, parts: 12 }, { component_id: 32, parts: 8 }] });
+    mockDb.queueResponse(choices);
+    await expect(save([line(13, 31)])).rejects.toMatchObject({
+      message: 'Gear housing: 13 rejected and rework parts, but only 12 were made so far in this shift.' });
+  });
+
+  test('a component with no job in the shift takes only what was made with no job on record', async () => {
+    // 20 made: 12 on the gear housing's job, 8 before any job was started
+    queueUpsert({ produced: 20, jobs: [{ component_id: 31, parts: 12 }] });
+    mockDb.queueResponse(choices);
+    await save([line(8, 40)]);
+    expect(insertOf().params[8]).toEqual([40]);
+
+    resetDb();
+    queueUpsert({ produced: 20, jobs: [{ component_id: 31, parts: 12 }] });
+    mockDb.queueResponse(choices);
+    await expect(save([line(9, 40)])).rejects.toMatchObject({ status: 422,
+      message: 'Cover: no job was started for it in this shift. Only the 8 parts made with no job on record can be rejected or reworked for it — 9 entered.' });
+  });
+
+  test('when every part was made on a job, a component with none in the shift is refused', async () => {
+    queueUpsert(twoJobs);
+    mockDb.queueResponse(choices);
+    await expect(save([line(1, 40)])).rejects.toMatchObject({ status: 422,
+      message: 'Cover: no job was started for it in this shift, so no parts of it are on record. Choose the component that ran.',
+      limit: { scope: 'no_job', component_ids: [40], limit: 0, entered: 1 } });
+  });
+
+  test('"not specified" counts toward the shift alone', async () => {
+    queueUpsert(twoJobs);
+    mockDb.queueResponse(choices);
+    await save([line(12, 31), line(8, null)]);
+    expect(insertOf().params[4]).toEqual([12, 8]);
+
+    resetDb();
+    queueUpsert(twoJobs);
+    mockDb.queueResponse(choices);
+    await expect(save([line(12, 31), line(9, null)])).rejects.toMatchObject({ status: 422,
+      message: 'Rejected (21) and rework (0) parts together are 21, but only 20 parts were made in this shift.' });
+  });
+
+  test('a shift not started yet takes none, and says why', async () => {
+    queueUpsert({ produced: 0 });
+    timeline.shiftParts.mockResolvedValue({ started: false, live: false, total: 0, without_job: 0, jobs: [] });
+    await expect(save([line(1, null)])).rejects.toMatchObject({ status: 422,
+      message: 'This shift has not started yet: rejected and rework parts can be recorded once it has made parts.' });
+  });
+
+  test('a limit already broken does not stop the save that mends it — only one that makes it worse', async () => {
+    // saved before these checks: 10 rejects of the shaft, which made 8
+    const over = [{ ...saved(55, 10, 0, 'Old'), component_id: 32, component_name: 'Shaft' }];
+    queueUpsert({ ...twoJobs, existing: over });
+    mockDb.queueResponse(choices);
+    await save([line(9, 32)]);                         // fewer: allowed, though still over
+    expect(insertOf().params[4]).toEqual([9]);
+
+    resetDb();
+    queueUpsert({ ...twoJobs, existing: over });
+    mockDb.queueResponse(choices);
+    await expect(save([line(11, 32)])).rejects.toMatchObject({ status: 422, limit: { scope: 'component', component_id: 32 } });
+
+    // the rework dialog is not held back by the rejects' old excess
+    resetDb();
+    queueUpsert({ ...twoJobs, existing: over });
+    mockDb.queueResponse(choices);
+    await quality.upsertQualityEntryService({ ...LINES_ARGS, kind: 'REWORK', lines: [line(2, 31, 'Burr', 'REWORK')] });
+    expect(insertOf().params[5]).toEqual([2]);
+  });
+
+  test('clearing a kind is always allowed, even with nothing made', async () => {
+    queueUpsert({ produced: 0, existing: [saved(55, 3, 0, 'Old')] });
+    const result = await save([]);
+    expect(result).toMatchObject({ action: 'updated', reject: 0 });
+    expect(deleteOf().params).toEqual([[55]]);
+  });
+
+  test('the parts made could not be read: nothing is saved, and the person is told to try again', async () => {
+    timeline.shiftParts.mockRejectedValue(new Error('canceling statement due to statement timeout'));
+    await expect(save([line(1, null)])).rejects.toMatchObject({ status: 503,
+      message: 'The parts made in this shift could not be checked just now. Try again in a minute.' });
+    expect(mockDb.connect).not.toHaveBeenCalled();
+  });
+
+  test('a component known only by a nameless saved line is named from the machine\'s list', async () => {
+    // a rework line saved for the cover without its name; now a reject for the bracket — neither had a job
+    queueUpsert({ ...twoJobs, existing: [{ ...saved(56, 0, 1, null, 'Burr'), component_id: 40, component_name: null }] });
+    mockDb.queueResponse({ rows: [{ id: 41, part_name: 'Bracket', part_number: null, operation_number: null, ran: false }] });
+    mockDb.queueResponse({ rows: [choices.rows[2]] });                  // the cover, looked up for the message
+    await expect(save([line(1, 41)])).rejects.toMatchObject({ status: 422,
+      message: 'Cover, Bracket: no job was started for them in this shift, so no parts of them are on record. Choose the component that ran.' });
+    expect(mockDb.calls().filter(c => /c\.id = ANY\(\$5::int\[\]\)/.test(c.text)).map(c => c.params[4])).toEqual([[41], [40]]);
+  });
+});
+
+describe('every line has its reason', () => {
+  test.each([
+    ['no reason', { kind: 'REJECT', qty: 1 }, 'Rejected line 2: enter the reason for these parts.'],
+    ['a blank reason', { kind: 'REJECT', qty: 1, reason: '   ' }, 'Rejected line 2: enter the reason for these parts.'],
+    ['only a dash', { kind: 'REJECT', qty: 1, reason: '-' }, 'Rejected line 2: write the reason in words, e.g. "Hole oversize".'],
+    ['only a number', { kind: 'REJECT', qty: 1, reason: '12' }, 'Rejected line 2: write the reason in words, e.g. "Hole oversize".']
+  ])('%s is refused before connecting', async (_name, second, message) => {
+    await expect(quality.upsertQualityEntryService({ ...LINES_ARGS, kind: 'REJECT',
+      lines: [{ kind: 'REJECT', qty: 1, reason: 'Hole oversize' }, second] }))
+      .rejects.toMatchObject({ status: 400, message });
+    expect(mockDb.connect).not.toHaveBeenCalled();
+  });
+
+  test('a reason in any script, and a short code with a letter, are words', () => {
+    const { reasonProblem } = quality._internal;
+    expect(reasonProblem('துளை பெரியது')).toBeNull();
+    expect(reasonProblem('NG')).toBeNull();
+    expect(reasonProblem('R12')).toBeNull();
+    expect(reasonProblem('A')).toMatch(/in words/);
+  });
+
+  test('the other kind\'s lines, sent along as saved, are not held to it', async () => {
+    queueUpsert();
+    await quality.upsertQualityEntryService({ ...LINES_ARGS, kind: 'REWORK', lines: [
+      { kind: 'REJECT', qty: 2, reason: null }, { kind: 'REWORK', qty: 1, reason: 'Burr' }] });
+    expect(insertedLines()).toEqual([[0, 1, null, 'Burr']]);
+  });
+
+  test('a pasted tab or line break in a reason is a space', async () => {
+    queueUpsert();
+    await quality.upsertQualityEntryService({ ...LINES_ARGS, kind: 'REJECT',
+      lines: [{ kind: 'REJECT', qty: 1, reason: 'Hole\toversize\r\non face' }] });
+    expect(insertedLines()).toEqual([[1, 0, 'Hole oversize on face', null]]);
+  });
+});
+
+describe('a save over lines someone else changed meanwhile', () => {
+  const { kindVersion } = quality._internal;
+  const rows = [saved(55, 2, 0, 'Hole oversize'), saved(56, 0, 3, null, 'Burr')];
+
+  test('the page gets a version of each kind\'s lines; it changes when those lines change', async () => {
+    queueDashboard({});
+    const { versions } = await quality.getQualityDashboardService(BASE_ARGS);
+    expect(versions).toEqual({ REJECT: expect.stringMatching(/^[0-9a-f]{16}$/), REWORK: expect.stringMatching(/^[0-9a-f]{16}$/) });
+    expect(kindVersion(rows, 'REJECT')).toBe(kindVersion([...rows].reverse(), 'REJECT'));
+    expect(kindVersion(rows, 'REJECT')).not.toBe(kindVersion([saved(55, 3, 0, 'Hole oversize'), rows[1]], 'REJECT'));
+    expect(kindVersion(rows, 'REJECT')).not.toBe(kindVersion([saved(57, 2, 0, 'Hole oversize'), rows[1]], 'REJECT'));
+    // a change to the rework is not a change to the rejects
+    expect(kindVersion(rows, 'REJECT')).toBe(kindVersion([rows[0], saved(56, 0, 9, null, 'Other')], 'REJECT'));
+  });
+
+  test('the lines the dialog opened on: saved', async () => {
+    queueUpsert({ existing: rows });
+    await quality.upsertQualityEntryService({ ...LINES_ARGS, kind: 'REJECT', version: kindVersion(rows, 'REJECT'),
+      lines: [{ kind: 'REJECT', qty: 1, reason: 'Not fit' }] });
+    expect(insertedLines()).toEqual([[1, 0, 'Not fit', null]]);
+  });
+
+  test('changed since: 409, nothing written', async () => {
+    queueUpsert({ existing: rows });
+    const opened = kindVersion([saved(54, 1, 0, 'Burr')], 'REJECT');
+    await expect(quality.upsertQualityEntryService({ ...LINES_ARGS, kind: 'REJECT', version: opened,
+      lines: [{ kind: 'REJECT', qty: 1, reason: 'Not fit' }] }))
+      .rejects.toMatchObject({ status: 409, code: 'QUALITY_CHANGED',
+        message: 'Someone else changed the rejected parts of this shift after you opened them. Load the latest, then make your change again.' });
+    expect(deleteOf()).toBeUndefined();
+    expect(insertOf()).toBeUndefined();
+    expect(mockDb.calls().at(-1).text).toBe('ROLLBACK');
+  });
+
+  test('a version that is not one is a 400 before connecting', async () => {
+    await expect(quality.upsertQualityEntryService({ ...LINES_ARGS, kind: 'REJECT', version: 'yesterday',
+      lines: [{ kind: 'REJECT', qty: 1, reason: 'Not fit' }] })).rejects.toMatchObject({ status: 400 });
+    expect(mockDb.connect).not.toHaveBeenCalled();
+  });
+});
+
+describe('the dashboard without the parts made', () => {
+  test('a failed read of what each component made still opens the page, with no limits to show', async () => {
+    timeline.shiftParts.mockRejectedValue(new Error('telemetry read failed'));
+    queueDashboard({ produced: 10 });
+    const result = await quality.getQualityDashboardService(BASE_ARGS);
+    expect(result.made).toBeNull();
+    expect(result.production.produced).toBe(10);
   });
 });
