@@ -22,6 +22,10 @@
  * So do the jobs that ran, with the parts each made (8 Dec 2026): a machine
  * can run two or three components in a day, one after another. And the same
  * bar is drawn for any past shift, or a whole day, on the Charts page.
+ *
+ * And the alarms the machine named (10 Dec 2026, the user: "Shift Timeline:
+ * the downtime reason shows, but the alarm's name does not"): each Alarm
+ * period of the bar with the alarms the controller reported in it.
  */
 const db = require('../db');
 const { plantSql, sharedEntityPlantSql } = require('../lib/read-scope');
@@ -223,6 +227,141 @@ function reasonTotals(segments, reasons, breaks) {
   return { reasons: [...byReason.values()].sort((a, b) => b.ms - a.ms), idle_without_reason: Math.max(0, unexplained) };
 }
 
+/* ── the alarms the machine named ─────────────────────────────────────── */
+
+/** What the collector writes when the controller names no alarm (or wrote before it named them). */
+const NO_ALARM_NAME = /^(unspecified|alarm)$/i;
+const ALARM_SINCE_DAYS = 7;
+
+/**
+ * An alarm as people read it: its code ("SV0401"), its name ("SERVO V-READY
+ * OFF") and any further text the controller sent. A name or code too long for
+ * its column was kept whole in the message ("Alarm type: …" / "Alarm code: …").
+ * With no name, the controller's own text is the name.
+ */
+function alarmText(row) {
+  const clean = v => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  let code = clean(row.alarm_code);
+  let name = clean(row.alarm_type);
+  const rest = [];
+  for (const line of String(row.message ?? '').split('\n')) {
+    const l = line.trim();
+    if (!l) continue;
+    if (l.startsWith('Alarm type: ')) name = clean(l.slice(12)) || name;
+    else if (l.startsWith('Alarm code: ')) code = clean(l.slice(12)) || code;
+    else rest.push(l);
+  }
+  if (name && NO_ALARM_NAME.test(name)) name = null;
+  let detail = rest.join(' · ') || null;
+  if (!name && detail) { name = detail; detail = null; }
+  if (detail && name && detail.toLowerCase() === name.toLowerCase()) detail = null;
+  return { code, name, detail, severity: clean(row.severity)?.toUpperCase() ?? null };
+}
+
+/**
+ * The alarms on this machine that touch [start, upto], a minute either side:
+ * one machine_alarms row per alarm the controller reported, opened when it
+ * appeared and closed when it cleared (an open one runs to now). Only those
+ * raised in the week before: a row open for longer is all but always one the
+ * collector never saw clear, and would name every later Alarm period.
+ */
+async function alarmsFor(machineId, companyId, start, upto) {
+  const { rows } = await db.query(`
+    SELECT (EXTRACT(EPOCH FROM a.started_at) * 1000)::bigint AS from_ms,
+           (EXTRACT(EPOCH FROM a.ended_at) * 1000)::bigint AS to_ms,
+           a.alarm_code, a.alarm_type, a.message, a.severity
+      FROM machine_alarms a
+     WHERE a.company_id = $1 AND a.machine_id = $2
+       AND a.started_at < $4::timestamptz
+       AND a.started_at > $3::timestamptz - INTERVAL '${ALARM_SINCE_DAYS} days'
+       AND (a.ended_at IS NULL OR a.ended_at > $3::timestamptz)
+     ORDER BY a.started_at, a.id
+     LIMIT 1000`, [companyId, machineId, new Date(start - GAP_MS), new Date(upto + GAP_MS)]);
+  return rows.map(r => {
+    const open = r.to_ms === null;
+    const from = Number(r.from_ms);
+    // still on: to now (a controller clock a little ahead can start it after now)
+    return { from, to: open ? Math.max(upto, from) : Number(r.to_ms), open, ...alarmText(r) };
+  }).filter(a => a.to >= a.from);
+}
+
+const alarmKey = a => `${a.code ?? ''}|${a.name ?? ''}`;
+
+/** The same alarm raised again within a minute is one alarm (a controller that flickers). Input in start order. */
+function joinAlarmRepeats(list) {
+  const out = [];
+  const lastOf = new Map();
+  for (const a of list) {
+    const last = lastOf.get(alarmKey(a));
+    if (last && a.from - last.to <= GAP_MS) {
+      if (a.to >= last.to) { last.to = a.to; last.open = a.open; }
+      continue;
+    }
+    const copy = { ...a };
+    out.push(copy);
+    lastOf.set(alarmKey(a), copy);
+  }
+  return out;
+}
+
+/** Does an alarm belong to [from, to]? Its times are the controller's clock and the
+ *  bar's the time its samples arrived (a Fanuc's come ~15 s late): a minute either side. */
+const alarmNear = (a, from, to) => a.from - GAP_MS < to && a.to + GAP_MS > from;
+
+/**
+ * Each Alarm period of the bar, with the alarms named in it, first raised
+ * first. Outside an Alarm period an alarm names nothing: a row left open
+ * while the machine was switched off does not paint its Off hours. The same
+ * alarm twice in one period is listed once, from its first start to its last
+ * end. A period with none was in alarm without the machine saying which.
+ */
+function alarmPeriods(segments, alarms) {
+  const named = alarms.filter(a => a.code || a.name);
+  const out = [];
+  for (const s of segments) {
+    if (s.state !== 'ALARM') continue;
+    const list = [];
+    for (const a of named) {
+      if (!alarmNear(a, s.from, s.to)) continue;
+      const same = list.find(x => alarmKey(x) === alarmKey(a));
+      if (same) {
+        same.from = Math.min(same.from, a.from);
+        if (a.to >= same.to) { same.to = a.to; same.open = a.open; }
+        continue;
+      }
+      list.push({ code: a.code, name: a.name, detail: a.detail, severity: a.severity, from: a.from, to: a.to, open: a.open });
+    }
+    out.push({ from: s.from, to: s.to, alarms: list });
+  }
+  return out;
+}
+
+/**
+ * The time in alarm with each alarm on, longest first, and how many times it
+ * was raised in an Alarm period; and the time in alarm with no alarm named.
+ * Several alarms on at once each count that time. The time is the alarm's own
+ * (at most the controller clock's few seconds short), never the minute either
+ * side it is matched by.
+ */
+function alarmTotals(segments, alarms, periods) {
+  const inAlarm = segments.filter(s => s.state === 'ALARM');
+  const byAlarm = new Map();
+  for (const a of alarms) {
+    if (!(a.code || a.name) || !inAlarm.some(s => alarmNear(a, s.from, s.to))) continue;
+    const hit = byAlarm.get(alarmKey(a)) || { code: a.code, name: a.name, severity: a.severity, spans: [], count: 0 };
+    hit.count += 1;
+    hit.spans.push({ from: a.from, to: a.to });
+    byAlarm.set(alarmKey(a), hit);
+  }
+  const list = [...byAlarm.values()].map(({ spans, ...hit }) => {
+    const on = union(spans);
+    const ms = inAlarm.reduce((n, s) => n + on.reduce((m, c) => m + overlap(s.from, s.to, c.from, c.to), 0), 0);
+    return { ...hit, ms };
+  }).sort((a, b) => b.ms - a.ms || b.count - a.count);
+  const unnamed = periods.filter(p => !p.alarms.length).reduce((n, p) => n + (p.to - p.from), 0);
+  return { alarms: list, alarm_unnamed: unnamed };
+}
+
 /** The hours' recorded output — the parts the jobs are credited with. */
 async function producedHours(machineId, companyId, start, upto, shiftId) {
   const params = [companyId, machineId, new Date(start), new Date(upto)];
@@ -298,12 +437,13 @@ async function stateSegments(id, start, upto) {
 async function draw(id, companyId, { start, end, nowMs, instances, shiftId }) {
   const upto = Math.min(nowMs, end);
 
-  const [segments, breakSet, reasons, jobs, hours] = await Promise.all([
+  const [segments, breakSet, reasons, jobs, hours, alarmRows] = await Promise.all([
     stateSegments(id, start, upto),
     breakRows(instances.map(i => i.shift.id), companyId),
     reasonsFor(id, companyId, start, upto),
     jobRuns(id, companyId, start, upto),
-    producedHours(id, companyId, start, upto, shiftId)
+    producedHours(id, companyId, start, upto, shiftId),
+    alarmsFor(id, companyId, start, upto)
   ]);
 
   const breaks = instances
@@ -316,6 +456,9 @@ async function draw(id, companyId, { start, end, nowMs, instances, shiftId }) {
   for (const b of union(breaks)) totals.breaks += overlap(b.from, b.to, start, upto);
   const why = reasonTotals(segments, reasons, breaks);
   const made = jobParts(jobs, hours, segments, start, upto);
+  const raised = joinAlarmRepeats(alarmRows);
+  const alarms = alarmPeriods(segments, raised);
+  const which = alarmTotals(segments, raised, alarms);
 
   return {
     segments,
@@ -323,9 +466,11 @@ async function draw(id, companyId, { start, end, nowMs, instances, shiftId }) {
     breaks_configured: breakSet.configured,
     reasons,
     jobs: made.jobs,
+    alarms,
     totals: {
       ...totals, reasons: why.reasons, idle_without_reason: why.idle_without_reason,
-      parts: made.total, parts_without_job: made.without_job
+      parts: made.total, parts_without_job: made.without_job,
+      alarms: which.alarms, alarm_unnamed: which.alarm_unnamed
     }
   };
 }
@@ -336,7 +481,7 @@ exports.machineTimeline = async (machineId, companyId, nowMs = Date.now()) => {
   if (!(await machineVisible(id, companyId))) return null;
 
   const shift = await currentShift(companyId);
-  if (!shift) return { shift: null, now: nowMs, segments: [], breaks: [], breaks_configured: true, totals: null };
+  if (!shift) return { shift: null, now: nowMs, segments: [], breaks: [], breaks_configured: true, alarms: [], totals: null };
 
   const instance = { shift, ...shiftWindow(shift, nowMs) };
   const { start, end } = instance;
@@ -392,7 +537,7 @@ exports.historyTimeline = async ({ machineId, companyId, date, shiftId, nowMs = 
 
   if (nowMs <= start) {
     return { ...head, live: false, upcoming: true, segments: [], breaks: [], breaks_configured: true,
-             reasons: [], jobs: [], totals: null };
+             reasons: [], jobs: [], alarms: [], totals: null };
   }
   return { ...head, live: nowMs < end, upcoming: false,
            ...(await draw(id, companyId, { start, end, nowMs, instances, shiftId: sid })) };
@@ -427,4 +572,5 @@ exports.shiftParts = async ({ machineId, companyId, shiftId, date, nowMs = Date.
   return { started: true, live: nowMs < end, start, end, total: made.total, without_job: made.without_job, jobs: made.jobs };
 };
 
-exports._internal = { buildSegments, shiftWindow, shiftOn, placeBreaks, reasonTotals, union, joinRepeats };
+exports._internal = { buildSegments, shiftWindow, shiftOn, placeBreaks, reasonTotals, union, joinRepeats,
+  alarmText, joinAlarmRepeats, alarmPeriods, alarmTotals };

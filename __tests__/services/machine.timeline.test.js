@@ -328,6 +328,150 @@ describe('jobs on the timeline', () => {
 });
 
 /*
+ * The alarms the machine named (10 Dec 2026, the user: "Shift Timeline: the
+ * downtime reason shows, but the alarm's name does not"). The bar's Alarm
+ * periods come from the telemetry flag; the names from machine_alarms, which
+ * the collector keeps one row per alarm — timed by the controller's clock.
+ */
+describe('alarms on the timeline', () => {
+  const NOW = T('12:00');
+  const shiftRow = { id: 5, shift_code: 'Shift 1', shift_name: 'Morning', start_time: '08:00:00', end_time: '20:00:00', break_minutes: 60 };
+  const at = (hhmm, st) => ({ t: String(T(hhmm)), st, prev_t: String(T(hhmm) - 5 * S) });
+  // Running 8–9, Alarm 9–9:30, Running, Alarm 10–10:20, Idle, Alarm 11–11:20, Idle, Alarm 11:50 to now
+  const changes = [{ t: String(T('08:00')), st: 'RUNNING', prev_t: null }, at('09:00', 'ALARM'), at('09:30', 'RUNNING'),
+    at('10:00', 'ALARM'), at('10:20', 'IDLE'), at('11:00', 'ALARM'), at('11:20', 'IDLE'), at('11:50', 'ALARM')];
+  const row = (id, from, to, extra = {}) => ({ id, from_ms: String(from), to_ms: to === null ? null : String(to),
+    alarm_code: null, alarm_type: 'UNSPECIFIED', message: null, severity: 'NORMAL', ...extra });
+  const servo = { alarm_code: 'SV0401', alarm_type: 'SERVO V-READY OFF', message: 'SERVO V-READY OFF', severity: 'CRITICAL' };
+
+  function given(alarms) {
+    mockDb.queueResponse({ rows: [{ id: 25 }] }, { rows: [shiftRow] },
+      { rows: changes }, { rows: [{ last: String(NOW - 5 * S) }] }, { rows: [] }, { rows: [] },
+      { rows: [] }, { rows: [] }, { rows: alarms });
+  }
+
+  const ROWS = () => [
+    // before the shift, cleared while it ran: no Alarm period of its own, so it names none
+    row(1, T('06:00'), T('08:30'), { alarm_code: 'OT0500', alarm_type: 'OVERTRAVEL +X' }),
+    // the controller's clock 15 s behind the bar's
+    row(2, T('09:00') - 15 * S, T('09:30') - 10 * S, servo),
+    row(3, T('09:10'), T('09:20'), { alarm_code: 'EX1046', alarm_type: 'SPINDLE ORIENTATION', severity: 'NORMAL' }),
+    // the same alarm raised again within a minute is one
+    row(4, T('10:00'), T('10:05'), servo),
+    row(5, T('10:05') + 30 * S, T('10:20') - 10 * S, servo),
+    // in alarm, the machine named nothing
+    row(6, T('11:00'), T('11:20')),
+    // no name but its own text, still on
+    row(7, T('11:52'), null, { message: 'DOOR INTERLOCK' })
+  ];
+
+  test('each Alarm period of the bar names the alarms in it, first raised first', async () => {
+    given(ROWS());
+    const d = await tl.machineTimeline(25, 4, NOW);
+    expect(d.alarms).toEqual([
+      { from: T('09:00'), to: T('09:30'), alarms: [
+        { code: 'SV0401', name: 'SERVO V-READY OFF', detail: null, severity: 'CRITICAL', from: T('09:00') - 15 * S, to: T('09:30') - 10 * S, open: false },
+        { code: 'EX1046', name: 'SPINDLE ORIENTATION', detail: null, severity: 'NORMAL', from: T('09:10'), to: T('09:20'), open: false }
+      ] },
+      { from: T('10:00'), to: T('10:20'), alarms: [
+        { code: 'SV0401', name: 'SERVO V-READY OFF', detail: null, severity: 'CRITICAL', from: T('10:00'), to: T('10:20') - 10 * S, open: false }
+      ] },
+      { from: T('11:00'), to: T('11:20'), alarms: [] },
+      { from: T('11:50'), to: NOW, alarms: [
+        { code: null, name: 'DOOR INTERLOCK', detail: null, severity: 'NORMAL', from: T('11:52'), to: NOW, open: true }
+      ] }
+    ]);
+  });
+
+  test('the time on each alarm, longest first, how often it was raised, and the alarm time with no name', async () => {
+    given(ROWS());
+    const d = await tl.machineTimeline(25, 4, NOW);
+    expect(d.totals.alarms).toEqual([
+      { code: 'SV0401', name: 'SERVO V-READY OFF', severity: 'CRITICAL', count: 2, ms: (29 * MIN + 50 * S) + (19 * MIN + 50 * S) },
+      { code: 'EX1046', name: 'SPINDLE ORIENTATION', severity: 'NORMAL', count: 1, ms: 10 * MIN },
+      { code: null, name: 'DOOR INTERLOCK', severity: 'NORMAL', count: 1, ms: 8 * MIN }
+    ]);
+    expect(d.totals.alarm_unnamed).toBe(20 * MIN);
+    expect(d.totals.ALARM).toBe(80 * MIN);
+  });
+
+  test('an alarm left open while the machine was switched off names only its Alarm period', async () => {
+    mockDb.queueResponse({ rows: [{ id: 25 }] }, { rows: [shiftRow] },
+      { rows: [{ t: String(T('08:00')), st: 'ALARM', prev_t: null }] }, { rows: [{ last: String(T('08:10')) }] },
+      { rows: [] }, { rows: [] }, { rows: [] }, { rows: [] },
+      { rows: [row(9, T('07:55'), null, servo)] });
+    const d = await tl.machineTimeline(25, 4, NOW);
+    expect(d.segments.map(x => x.state)).toEqual(['ALARM', 'OFF']);
+    expect(d.alarms).toEqual([{ from: T('08:00'), to: T('08:10'), alarms: [expect.objectContaining({ code: 'SV0401', open: true })] }]);
+    // its time is the time the bar was in alarm, not the hours it stayed open
+    expect(d.totals.alarms).toEqual([expect.objectContaining({ code: 'SV0401', ms: 10 * MIN, count: 1 })]);
+  });
+
+  test('reads only this company\'s alarms for this machine near the shift so far, the last week at most', async () => {
+    given([]);
+    const d = await tl.machineTimeline(25, 4, NOW);
+    const q = mockDb.calls().find(c => /FROM machine_alarms/.test(c.text));
+    expect(q.params).toEqual([4, 25, new Date(T('08:00') - MIN), new Date(NOW + MIN)]);
+    expect(q.text).toMatch(/a\.company_id = \$1 AND a\.machine_id = \$2/);
+    expect(q.text).toMatch(/INTERVAL '7 days'/);
+    expect(q.text).toMatch(/LIMIT 1000/);
+    expect(mockDb.calls().every(c => !/INSERT|UPDATE|DELETE/.test(c.text))).toBe(true);
+    // no alarm at all: Alarm periods are listed, each with none named
+    expect(d.alarms.map(p => p.alarms)).toEqual([[], [], [], []]);
+    expect(d.totals).toMatchObject({ alarms: [], alarm_unnamed: 80 * MIN });
+  });
+
+  test('a shift with no Alarm period lists none, and a shift not started yet none either', async () => {
+    mockDb.queueResponse({ rows: [{ id: 25 }] }, { rows: [shiftRow] },
+      { rows: [{ t: String(T('08:00')), st: 'RUNNING', prev_t: null }] }, { rows: [{ last: String(NOW - 5 * S) }] },
+      { rows: [] }, { rows: [] }, { rows: [] }, { rows: [] }, { rows: [row(1, T('09:00'), T('09:05'), servo)] });
+    const d = await tl.machineTimeline(25, 4, NOW);
+    expect(d.alarms).toEqual([]);
+    expect(d.totals).toMatchObject({ alarms: [], alarm_unnamed: 0 });
+
+    resetDb();
+    mockDb.queueResponse({ rows: [{ id: 25 }] }, { rows: [shiftRow] });
+    const later = await tl.historyTimeline({ machineId: 25, companyId: 4, date: '2026-09-25', shiftId: 5, nowMs: NOW });
+    expect(later).toMatchObject({ upcoming: true, alarms: [] });
+  });
+});
+
+describe('an alarm as people read it', () => {
+  const { alarmText } = tl._internal;
+
+  test('its code, its name and any further text; a placeholder name is no name', () => {
+    expect(alarmText({ alarm_code: ' EX1046 ', alarm_type: 'SPINDLE ORIENTATION', message: 'SPINDLE ORIENTATION', severity: 'critical' }))
+      .toEqual({ code: 'EX1046', name: 'SPINDLE ORIENTATION', detail: null, severity: 'CRITICAL' });
+    expect(alarmText({ alarm_code: 'SV0401', alarm_type: 'UNSPECIFIED', message: null, severity: null }))
+      .toEqual({ code: 'SV0401', name: null, detail: null, severity: null });
+    expect(alarmText({ alarm_code: null, alarm_type: 'ALARM', message: '  ', severity: 'HIGH' }))
+      .toEqual({ code: null, name: null, detail: null, severity: 'HIGH' });
+  });
+
+  test('with no name, the controller\'s own text is the name', () => {
+    expect(alarmText({ alarm_code: null, alarm_type: 'UNSPECIFIED', message: 'DOOR INTERLOCK', severity: 'NORMAL' }))
+      .toMatchObject({ code: null, name: 'DOOR INTERLOCK', detail: null });
+  });
+
+  test('a name or code too long for its column is read whole from the message, the rest is its detail', () => {
+    const long = 'SPINDLE AMPLIFIER OVERHEAT DETECTED ON THE MAIN SPINDLE DRIVE';
+    expect(alarmText({ alarm_code: 'X~1a2b', alarm_type: long.slice(0, 50),
+      message: `Alarm type: ${long}\nAlarm code: X-0001-LONG\nCheck the fan`, severity: 'NORMAL' }))
+      .toEqual({ code: 'X-0001-LONG', name: long, detail: 'Check the fan', severity: 'NORMAL' });
+  });
+});
+
+describe('joining repeated alarms', () => {
+  const { joinAlarmRepeats } = tl._internal;
+  const a = (code, from, to, open = false) => ({ code, name: code, from, to, open });
+
+  test('the same alarm again within a minute is one, even with another alarm between; after longer it is two', () => {
+    expect(joinAlarmRepeats([a('A', 0, 10 * S), a('B', 5 * S, 20 * S), a('A', 50 * S, 90 * S), a('A', 200 * S, 300 * S, true)]))
+      .toEqual([a('A', 0, 90 * S), a('B', 5 * S, 20 * S), a('A', 200 * S, 300 * S, true)]);
+  });
+});
+
+/*
  * What one shift made, and each job's part of it — for the Quality page,
  * which holds a component's rejected and rework parts to what it made
  * (10 Dec 2026). The same split as the jobs table on the bar.
