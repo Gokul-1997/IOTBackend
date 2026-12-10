@@ -13,7 +13,9 @@
 const REPORT_COLUMNS = {
   'production': [
     { key: 'machine',      label: 'Machine',      default: true  },
-    { key: 'operator',     label: 'Operator',     default: true  },
+    { key: 'part_name',    label: 'Part Name',    default: true  },
+    { key: 'operation_number', label: 'Operation No.', default: true },
+    { key: 'operator',     label: 'Operator Name', default: true  },
     { key: 'shift',        label: 'Shift',        default: true  },
     { key: 'hour',         label: 'Hour',         default: true  },
     { key: 'run_time',     label: 'Run Time',     default: true  },
@@ -21,7 +23,22 @@ const REPORT_COLUMNS = {
     { key: 'setup_time',   label: 'Setup Time',   default: false },
     { key: 'off_time',     label: 'Off Time',     default: false },
     { key: 'produced_qty', label: 'Parts Made',   default: true, numeric: true },
+    { key: 'rejections',   label: 'Shift Rejections', default: true, numeric: true },
+    { key: 'reworks',      label: 'Shift Reworks', default: true, numeric: true },
     { key: 'energy_kwh',   label: 'Energy (kWh)', default: true, numeric: true }
+  ],
+  'quality': [
+    { key: 'date', label: 'Shift Date', default: true },
+    { key: 'machine', label: 'Machine', default: true },
+    { key: 'shift', label: 'Shift', default: true },
+    { key: 'operator', label: 'Assigned Operator', default: true },
+    { key: 'recorded_by', label: 'Recorded By', default: true },
+    { key: 'part_name', label: 'Part Name', default: true },
+    { key: 'operation_number', label: 'Operation No.', default: true },
+    { key: 'rejections', label: 'Rejections', default: true, numeric: true },
+    { key: 'rejection_reason', label: 'Rejection Reason', default: true },
+    { key: 'reworks', label: 'Reworks', default: true, numeric: true },
+    { key: 'rework_reason', label: 'Rework Reason', default: true }
   ],
   'oee-hourly': [
     { key: 'machine',      label: 'Machine',       default: true },

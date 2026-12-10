@@ -115,7 +115,10 @@ describe('a small report downloads as the screen shows it', () => {
     expect(mockDb.calls()[0].params).toEqual([5, '2026-10-20', '2026-10-20', expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/)]);
     const sheet = await sheetOf(res.body);
     // an empty report still says what it would have held
-    expect(sheet.getRow(1).values.slice(1)).toEqual(['Machine', 'Operator', 'Shift', 'Hour', 'Run Time', 'Idle Time', 'Parts Made', 'Energy (kWh)']);
+    expect(sheet.getRow(1).values.slice(1)).toEqual([
+      'Machine', 'Part Name', 'Operation No.', 'Operator Name', 'Shift', 'Hour', 'Run Time', 'Idle Time',
+      'Parts Made', 'Shift Rejections', 'Shift Reworks', 'Energy (kWh)'
+    ]);
   });
 });
 

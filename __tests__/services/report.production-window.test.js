@@ -24,7 +24,9 @@ test('production summary preserves stored quantities and the existing row/summar
   expect(result.summary).toEqual({ total_parts: 149, run_hours: '37.75', total_energy: '30.52', efficiency_pct: '95.0' });
   expect(result.rows[0]).toEqual({ ...rows[0], run_time: '20:00', idle_time: '01:00', setup_time: '00:10', off_time: '00:00' });
   expect(mockDb.calls()).toHaveLength(1);
-  expect(mockDb.calls()[0].text).not.toMatch(/multiplication_factor|JOIN components/);
+  expect(mockDb.calls()[0].text).not.toMatch(/multiplication_factor/);
+  expect(mockDb.calls()[0].text).toContain('j.started_at < bucket.time_end');
+  expect(mockDb.calls()[0].text).toContain('c.id = j.component_id AND c.company_id = $1');
 });
 
 test('the shift window includes its first partial hour and guards an upcoming shift bucket', async () => {

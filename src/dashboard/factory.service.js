@@ -15,6 +15,7 @@ const { severityClass } = require('./severity');
 const { resolveWindow, parseMachineId } = require('./window');
 const oeeSvc = require('./oee.dashboard.service');
 const energyStore = require('./energy-store');
+const { getRecordedCost } = require('./downtime.service');
 
 /* Critical / Non-Critical / Information — one definition, see severity.js. */
 const SEVERITY_CLASS = severityClass('severity');
@@ -255,7 +256,7 @@ exports.getFactoryDashboard = async (req) => {
     [companyId, win.day, asOf.toISOString(), ...(machineId ? [machineId] : [])]
   );
 
-  const [machineFactors, downtimeRes, alarmRes, monthRes] = await Promise.all([
+  const [machineFactors, downtimeRes, alarmRes, monthRes, downtimeCost] = await Promise.all([
     oeeSvc.machineFactors({ companyId, machineId, shiftId: win.shift?.id || null, day: win.day }),
     db.query(`
       SELECT COALESCE(r.name,'Unclassified') AS reason,
@@ -276,8 +277,9 @@ exports.getFactoryDashboard = async (req) => {
         ${machineId ? 'AND machine_id = $4' : ''}
         ${eventShift ? `AND shift_id = ${eventShift}` : ''}
       GROUP BY 1`, eventParams),
-    monthRequest
-  ].map((work, i) => watch.time(['oee', 'downtime', 'alarms', 'month_kwh'][i], work)));
+    monthRequest,
+    getRecordedCost({ companyId, machineId, shiftId: win.shift?.id ?? null, start: eventStart, end: eventEnd })
+  ].map((work, i) => watch.time(['oee', 'downtime', 'alarms', 'month_kwh', 'downtime_cost'][i], work)));
 
   /* Keep the existing OEE derivation/cycle/quality method, but its production
      inputs must be the exact same shift-day rows as the other factory tiles.
@@ -480,6 +482,7 @@ exports.getFactoryDashboard = async (req) => {
     shiftwise: inScope,
 
     downtime: {
+      ...downtimeCost,
       total_seconds:     dtTotal,
       planned_seconds:   dtRows.filter(r => r.category === 'PLANNED').reduce((a, r) => a + r.seconds, 0),
       unplanned_seconds: dtRows.filter(r => r.category !== 'PLANNED').reduce((a, r) => a + r.seconds, 0),

@@ -341,6 +341,13 @@ function costTotals(cells) {
   };
 }
 
+/** Factory Overall uses the same pricing rules with its selected shift window. */
+exports.getRecordedCost = async ({ companyId, machineId, shiftId, start, end }) => {
+  if (Date.parse(end) <= Date.parse(start)) return costTotals([]);
+  const cells = await costCells(eventFilter({ companyId, machineId, shiftId, start, end }));
+  return costTotals(cells.filter(cell => cell.seconds > 0));
+};
+
 /** Each Pareto row with what its downtime cost, across every machine it happened on. */
 function withCost(reasons, cells) {
   const byKey = new Map();

@@ -46,6 +46,18 @@ exports.productionData = async (req, res, next) => {
   } catch (err) { next(err); }
 };
 
+exports.qualityData = async (req, res, next) => {
+  try {
+    const { date_from, date_to } = req.query;
+    assertDirectRange(date_from, date_to);
+    res.json({
+      status: 'success',
+      data: await svc.qualityData(req.user.company_id, date_from, date_to || date_from,
+        idFilter(req.query, 'machine_id'), idFilter(req.query, 'shift_id'), idFilter(req.query, 'operator_id'))
+    });
+  } catch (err) { next(err); }
+};
+
 exports.oeeHourlyData = async (req, res, next) => {
   try {
     const { date_from, date_to, machine_id, shift_id, operator_id } = req.query;
@@ -156,6 +168,7 @@ const download = type => async (req, res, next) => {
 exports.hourlyOeeExcel  = download('oee-hourly');
 exports.shiftOeeExcel   = download('shift-oee');
 exports.productionExcel = download('production');
+exports.qualityExcel = download('quality');
 
 
 /* ─────────────────────────────────────────────────────────
