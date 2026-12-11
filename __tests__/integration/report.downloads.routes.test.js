@@ -77,6 +77,8 @@ describe('Quality Report permissions', () => {
     mockDb.queueResponse(rows([]), rows([]));
     await request(app).get('/api/reports/machines').expect(200);
     await request(app).get('/api/reports/quality-data').query(dates).expect(200);
+    await request(app).get('/api/reports/columns').query({ type: 'quality' }).expect(200);
+    await request(app).get('/api/reports/columns').query({ type: 'production' }).expect(403);
     await request(app).get('/api/reports/production-data').query(dates).expect(403);
     await request(app).get('/api/reports/quality').query(dates).expect(403);
     expect(mockDb.calls()).toHaveLength(2);
