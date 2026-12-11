@@ -79,7 +79,7 @@ module.exports = function audited(resource) {
 
         audit.log({
           user_id:    req.user?.id ?? null,
-          company_id: req.user?.company_id ?? null,
+          company_id: req.auditCompanyId ?? req.user?.company_id ?? null,
           action:     actionFor(req.method, resource),
           resource,
           resource_id: resourceId,

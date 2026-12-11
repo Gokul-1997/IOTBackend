@@ -197,14 +197,32 @@ exports.RESERVED_ROLE_NAMES  = RESERVED_ROLE_NAMES;
 
 function forbidden(message) { return { status: 403, message }; }
 
-/* S&T gives no one a role. A company's admin is made with the company, and
-   that admin gives everyone else theirs — a second admin included. */
-const SNT_ASSIGNS_NO_ROLES = "S&T doesn't assign roles. A company's admin is set when the company is created, and the admin assigns every other role.";
+const SNT_ASSIGNS_NO_ROLES = "S&T doesn't assign roles without selecting the user's company.";
 
-/** Creating, editing, copying and deleting roles is the company admin's job. */
+const companyMemberSql = `NOT EXISTS (
+  SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id
+  WHERE ur.user_id = u.id AND r.role_name IN ('SNT_SUPER', 'COMPANY_ADMIN', 'ADMIN')
+)`;
+
+exports.listMembers = async (actor = {}) => {
+  if (!actor.is_snt_super || !actor.manage_company_roles || !actor.company_id) {
+    throw forbidden('Select a company to manage its users’ roles.');
+  }
+  const { rows } = await db.query(
+    `SELECT u.id, u.username, u.email,
+            ARRAY(SELECT ur.role_id FROM user_roles ur WHERE ur.user_id = u.id ORDER BY ur.role_id) AS role_ids
+       FROM users u
+      WHERE u.company_id = $1 AND ${companyMemberSql}
+      ORDER BY u.username, u.id`,
+    [actor.company_id]
+  );
+  return rows;
+};
+
+/** S&T must use the explicitly selected company for tenant role changes. */
 function requireCompanyAdmin(actor = {}) {
-  if (actor.is_snt_super) {
-    throw forbidden("Roles are managed by each company's admin. S&T sets what a company can use in Manage Access.");
+  if (actor.is_snt_super && !actor.manage_company_roles) {
+    throw forbidden('Select a company to manage its roles.');
   }
   if (!actor.company_id) throw forbidden('No company on this account');
 }
@@ -337,7 +355,7 @@ function nameTaken(e, name) {
  * Takes a client so callers can run it inside their own transaction.
  */
 async function assertAssignable(client, roleIds, { actor = {}, targetCompanyId }) {
-  if (actor.is_snt_super) throw forbidden(SNT_ASSIGNS_NO_ROLES);
+  if (actor.is_snt_super && !actor.manage_company_roles) throw forbidden(SNT_ASSIGNS_NO_ROLES);
   for (const roleId of roleIds) {
     /* FOR UPDATE, matching the lock remove() takes: without it a role could
        be deleted between this check and the insert, and the insert would
@@ -348,6 +366,8 @@ async function assertAssignable(client, roleIds, { actor = {}, targetCompanyId }
     );
     const role = rows[0];
     if (!role) throw { status: 404, message: `Role ${roleId} not found` };
+
+    if (actor.is_snt_super && role.is_system) throw forbidden('Choose a company role');
 
     if (role.is_system && RETIRED_SYSTEM_ROLES.includes(role.role_name)) {
       throw forbidden(`Role ${role.role_name} is no longer in use`);
@@ -374,10 +394,10 @@ exports.assertAssignable = assertAssignable;
  * List roles for a company (+ system roles that apply to all).
  * SNT_SUPER sees all.
  */
-exports.list = async ({ company_id, is_snt_super = false } = {}) => {
+exports.list = async ({ company_id, is_snt_super = false, manage_company_roles = false } = {}) => {
   let query, params;
 
-  if (is_snt_super) {
+  if (is_snt_super && !manage_company_roles) {
     /* The shared roles only — Company Admin (and S&T's own). A company's
        roles are that company's business; S&T neither manages nor needs to
        read them, and the S&T Users page only looks up Company Admin here. */
@@ -448,7 +468,7 @@ exports.list = async ({ company_id, is_snt_super = false } = {}) => {
  * tells an attacker something they should not learn from a permission
  * error.
  */
-async function loadRoleFor(client, roleId, { company_id, is_snt_super = false } = {}, lock = false) {
+async function loadRoleFor(client, roleId, { company_id, is_snt_super = false, manage_company_roles = false } = {}, lock = false) {
   const { rows } = await client.query(
     `SELECT id, role_name, is_system, company_id FROM roles WHERE id = $1${lock ? ' FOR UPDATE' : ''}`,
     [roleId]
@@ -457,7 +477,7 @@ async function loadRoleFor(client, roleId, { company_id, is_snt_super = false } 
   if (!role) throw { status: 404, message: 'Role not found' };
 
   // S&T staff administer every tenant; a company admin only their own.
-  if (!is_snt_super) {
+  if (!is_snt_super || manage_company_roles) {
     if (!company_id || role.company_id !== company_id) {
       throw { status: 404, message: 'Role not found' };
     }
@@ -716,8 +736,8 @@ exports.remove = async (roleId, actor = {}) => {
  * escalation across a company boundary, and neither left a trace.
  */
 exports.assign = async (user_id, role_ids, actor = {}) => {
-  const ids = Array.isArray(role_ids) ? role_ids.map(Number).filter(n => Number.isInteger(n) && n > 0) : [];
-  if (actor.is_snt_super) throw forbidden(SNT_ASSIGNS_NO_ROLES);
+  const ids = cleanIds(role_ids);
+  if (actor.is_snt_super && !actor.manage_company_roles) throw forbidden(SNT_ASSIGNS_NO_ROLES);
 
   const client = await db.connect();
   try {
@@ -737,6 +757,14 @@ exports.assign = async (user_id, role_ids, actor = {}) => {
     // All role mutations lock roles before users. Two replacements of the
     // same user's role set must serialize, rather than interleave inserts.
     await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [user_id]);
+
+    if (actor.is_snt_super) {
+      const { rows } = await client.query(
+        `SELECT 1
+           FROM users u
+          WHERE u.id = $1 AND u.company_id = $2 AND ${companyMemberSql}`, [user_id, actor.company_id]);
+      if (!rows.length) throw { status: 404, message: 'Company user not found' };
+    }
 
     await client.query(`DELETE FROM user_roles WHERE user_id = $1`, [user_id]);
     for (const r of ids) {
@@ -761,11 +789,11 @@ exports.assign = async (user_id, role_ids, actor = {}) => {
  * If company_id provided, only return permissions that the company
  * has been granted access to by super user. SNT_SUPER sees all.
  */
-exports.listPermissions = async ({ company_id, is_snt_super } = {}) => {
+exports.listPermissions = async ({ company_id, is_snt_super, manage_company_roles } = {}) => {
   const { APP_MODULES } = require('../plans/plan.service');
 
   let query, params;
-  if (is_snt_super) {
+  if (is_snt_super && !manage_company_roles) {
     query = `SELECT id, permission_key, description FROM permissions WHERE permission_key LIKE 'page:%' ORDER BY permission_key`;
     params = [];
   } else if (!company_id) {

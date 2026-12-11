@@ -60,7 +60,8 @@ const DEFAULT_ROLES = [
       ...all('charts'),
       /* "Quality View Only" — the widgets, but not `edit`, which is what
          puts the quality-entry form on the page. */
-      ...some('quality', ['view', 'oee-metrics', 'production-cards', 'hourly-chart'])
+      ...some('quality', ['view', 'oee-metrics', 'production-cards', 'hourly-chart']),
+      ...some('quality-report', ['view'])
     ]
   },
   {
@@ -86,7 +87,8 @@ const DEFAULT_ROLES = [
     description: 'Owns quality: the OEE dashboard, and the quality screen including entry.',
     permissions: () => [
       ...some('analytics-oee', ['view', 'export']),
-      ...all('quality')   // including `edit` — this role enters the readings
+      ...all('quality'),  // including `edit` — this role enters the readings
+      ...some('quality-report', ['view'])
     ]
   },
   {

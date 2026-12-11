@@ -5,7 +5,7 @@ const roleMidd = require('../middleware/role.middleware');
 const validate = require('../middleware/validate.middleware');
 const audited = require('../middleware/audit.middleware');
 
-const ADMINS = ['SNT_SUPER', 'COMPANY_ADMIN'];
+const ADMINS = ['SNT_SUPER', 'COMPANY_ADMIN', 'ADMIN'];
 
 // Seed page permissions (SNT_SUPER only, run once)
 router.post('/pages/seed', auth, audited('role'), roleMidd(['SNT_SUPER']), ctrl.seedPages);
@@ -15,6 +15,7 @@ router.get('/pages/list', auth, roleMidd(ADMINS), ctrl.listPermissions);
 
 // List all permissions
 router.get('/permissions/list', auth, roleMidd(ADMINS), ctrl.listPermissions);
+router.get('/members', auth, roleMidd(['SNT_SUPER']), ctrl.members);
 
 // List roles (company-scoped)
 router.get('/', auth, roleMidd(ADMINS), ctrl.list);
@@ -22,11 +23,8 @@ router.get('/', auth, roleMidd(ADMINS), ctrl.list);
 // Get role by ID
 router.get('/:id', auth, roleMidd(ADMINS), ctrl.getById);
 
-/* Creating, copying, editing and deleting roles is the company admin's.
-   S&T reads roles (support) and sets what a company can use in Manage
-   Access; the service refuses S&T on these routes with a message saying so,
-   rather than the route hiding them, so S&T gets an explanation, not a 403
-   with no reason. */
+/* S&T must select the tenant for role changes. The service checks role and
+   user ownership within that tenant on every mutation. */
 
 // Create a role for the caller's company
 router.post('/', auth, audited('role'), roleMidd(ADMINS), validate({

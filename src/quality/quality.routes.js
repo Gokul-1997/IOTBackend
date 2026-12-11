@@ -10,7 +10,7 @@ router.get("/", auth, access('page:quality:view'), controller.getQualityDashboar
 /* Recording rejects and rework changes the figures OEE is computed from, so
    it needs Quality → Edit. It had no check at all: SUPERVISOR, set up as
    Quality view-only, could change them. */
-router.post("/entry", auth, access('page:quality:edit'), validate({
+router.post("/entry", auth, access('page:quality:view'), access('page:quality:edit'), validate({
   machine_id:  { required: true, label: 'Machine' },
   shift_id:    { required: true, label: 'Shift' },
   date:        { required: true, label: 'Date' },

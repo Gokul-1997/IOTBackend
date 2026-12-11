@@ -32,7 +32,7 @@ const sql = () => mockDb.calls().map(c => c.text);
 
 /* ─────────────────────────── who may manage roles ─────────────────────────── */
 
-describe('S&T reads roles but does not manage them', () => {
+describe('S&T must explicitly select the company before managing roles', () => {
   test.each([
     ['create', () => svc.create({ role_name: 'LINE LEAD' }, sntSuper)],
     ['copy',   () => svc.copy(51, { role_name: 'NIGHT SUP' }, sntSuper)],
@@ -40,7 +40,7 @@ describe('S&T reads roles but does not manage them', () => {
     ['permissions', () => svc.assignPermissions(10, [1], sntSuper)],
     ['delete', () => svc.remove(10, sntSuper)]
   ])('%s is refused with an explanation, before any query', async (_n, call) => {
-    await expect(call()).rejects.toMatchObject({ status: 403, message: /managed by each company's admin/ });
+    await expect(call()).rejects.toMatchObject({ status: 403, message: /select a company/i });
     expect(mockDb.calls()).toHaveLength(0);
   });
 
@@ -54,6 +54,44 @@ describe('S&T reads roles but does not manage them', () => {
     mockDb.queueResponse({ rows: [] });
     await svc.list({ is_snt_super: true });
     expect(sql()[0]).toMatch(/r\.company_id IS NULL/);
+  });
+
+  const scoped = { ...sntSuper, company_id: 4, manage_company_roles: true };
+
+  test('a selected company scopes roles, permission options, and assignable users', async () => {
+    mockDb.queueResponse({ rows: [] }, { rows: [] }, { rows: [] });
+    await svc.list(scoped);
+    await svc.listPermissions(scoped);
+    await svc.listMembers(scoped);
+    expect(mockDb.calls().map(call => call.params[0])).toEqual([4, 4, 4]);
+    expect(sql()[0]).toContain('r.company_id = $1');
+    expect(sql()[1]).toContain('cp.company_id = $1');
+    expect(sql()[2]).toContain("r.role_name IN ('SNT_SUPER', 'COMPANY_ADMIN', 'ADMIN')");
+  });
+
+  test('selecting a company does not permit changing another company’s role or user', async () => {
+    mockDb.queueResponse({}, { rows: [{ id: 50, company_id: 5 }] }, {},
+      {}, { rows: [{ id: 13, company_id: 5 }] }, {});
+    await expect(svc.assignPermissions(50, [1], scoped)).rejects.toMatchObject({ status: 404 });
+    await expect(svc.assign(13, [50], scoped)).rejects.toMatchObject({ status: 404 });
+    expect(sql().some(query => /^DELETE/i.test(query.trim()))).toBe(false);
+  });
+
+  test('S&T can give a company user a role from that company', async () => {
+    mockDb.queueResponse({}, { rows: [{ id: 13, company_id: 4 }] },
+      { rows: [{ id: 50, role_name: 'QUALITY REPORT ONLY', company_id: 4, is_system: false }] },
+      {}, { rows: [{ '?column?': 1 }] }, {}, {}, {}, {});
+    await expect(svc.assign(13, [50], scoped)).resolves.toEqual({ user_id: 13, role_ids: [50] });
+    expect(mockDb.calls().find(call => /INSERT INTO user_roles/.test(call.text)).params).toEqual([13, 50]);
+  });
+
+  test('the tenant role editor cannot assign a shared administrator role or replace an administrator’s roles', async () => {
+    mockDb.queueResponse({}, { rows: [{ id: 13, company_id: 4 }] },
+      { rows: [{ id: 6, role_name: 'COMPANY_ADMIN', company_id: null, is_system: true }] }, {});
+    await expect(svc.assign(13, [6], scoped)).rejects.toMatchObject({ status: 403 });
+    mockDb.queueResponse({}, { rows: [{ id: 12, company_id: 4 }] }, {}, { rows: [] }, {});
+    await expect(svc.assign(12, [], scoped)).rejects.toMatchObject({ status: 404 });
+    expect(sql().some(query => /^DELETE/i.test(query.trim()))).toBe(false);
   });
 });
 

@@ -65,6 +65,43 @@ beforeEach(async () => {
   await require('../../src/redis').set('company_grants:5', '[]', 'EX', 60);
 });
 
+describe('Quality Report permissions', () => {
+  const view = 'page:quality-report:view';
+  const download = 'page:quality-report:export';
+  const dates = { date_from: '2026-10-21', date_to: '2026-10-21' };
+  const grantCompany = keys => require('../../src/redis').set('company_grants:5', JSON.stringify(keys), 'EX', 60);
+
+  test('report-only access loads filters and the Quality preview, with no production preview or export', async () => {
+    mockUser.permissions = [view];
+    await grantCompany([view, download]);
+    mockDb.queueResponse(rows([]), rows([]));
+    await request(app).get('/api/reports/machines').expect(200);
+    await request(app).get('/api/reports/quality-data').query(dates).expect(200);
+    await request(app).get('/api/reports/production-data').query(dates).expect(403);
+    await request(app).get('/api/reports/quality').query(dates).expect(403);
+    expect(mockDb.calls()).toHaveLength(2);
+  });
+
+  test('Quality and general Reports grants leave Quality Report closed', async () => {
+    mockUser.permissions = ['page:quality:view', 'page:reports:view', 'page:reports:export'];
+    await grantCompany([...mockUser.permissions, view, download]);
+    await request(app).get('/api/reports/quality-data').query(dates).expect(403);
+    await request(app).get('/api/reports/quality').query(dates).expect(403);
+    expect(mockDb.calls()).toHaveLength(0);
+  });
+
+  test('PDF requires both grants and the company can independently revoke Export', async () => {
+    mockUser.permissions = [view, download];
+    await grantCompany([view]);
+    await request(app).get('/api/reports/quality').query({ ...dates, format: 'pdf' }).expect(403);
+    await grantCompany([view, download]);
+    mockDb.queueResponse(rows([{ machine: 'VMC19', operator: 'Fixture Operator', rejections: 3 }]));
+    const res = await request(app).get('/api/reports/quality').query({ ...dates, format: 'pdf' })
+      .buffer(true).parse(binary).expect(200);
+    expect(res.body.subarray(0, 5).toString()).toBe('%PDF-');
+  });
+});
+
 describe('a small report downloads as the screen shows it', () => {
   test('PDF uses the same tenant, dates, filters and selected columns', async () => {
     mockDb.queueResponse(rows([shiftRow('VMC19', '62.10')]));

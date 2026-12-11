@@ -24,10 +24,10 @@ const APP_MODULES = [
      these `dashboard:factory` and so on would have let anyone holding a
      single live-dashboard widget through the old guard for all nine. */
   { key: 'analytics-factory',     label: 'Factory Overall',        group: 'Analytics', actions: ['view'] },
-  { key: 'analytics-maintenance', label: 'Maintenance Dashboard',  group: 'Analytics', actions: ['view'] },
-  { key: 'analytics-preventive',  label: 'Breakdown', group: 'Analytics', actions: ['view'] },
+  { key: 'analytics-maintenance', label: 'Machine Health',        group: 'Analytics', actions: ['view'] },
+  { key: 'analytics-preventive',  label: 'Schedule · Breakdown',  group: 'Analytics', actions: ['view'] },
   { key: 'analytics-periodic',    label: 'Schedule',  group: 'Analytics', actions: ['view', 'export'] },
-  { key: 'analytics-alarms',      label: 'Alarm Report',           group: 'Analytics', actions: ['view', 'export'] },
+  { key: 'analytics-alarms',      label: 'Alarms Dashboard',      group: 'Analytics', actions: ['view', 'export'] },
   { key: 'analytics-downtime',    label: 'Downtime Analysis',      group: 'Analytics', actions: ['view', 'export'] },
   { key: 'analytics-operators',   label: 'Operator Performance',   group: 'Analytics', actions: ['view', 'export'] },
   { key: 'analytics-oee',         label: 'OEE Dashboard',          group: 'Analytics', actions: ['view', 'export'] },
@@ -44,6 +44,8 @@ const APP_MODULES = [
 
   // ── Quality (widget-level) ──
   { key: 'quality',        label: 'Quality',          group: 'Main',   actions: ['view', 'oee-metrics', 'production-cards', 'hourly-chart', 'edit'] },
+  { key: 'quality-report', label: 'Quality Report',   group: 'Analytics', actions: ['view', 'export'],
+    actionLabels: { view: 'View Quality Report', export: 'Export Quality Report (CSV, Excel, PDF)' } },
 
   // ── Phase 2 modules — added here because they were shipped with routes
   // and a nav entry (header.component.ts) but never registered as a real

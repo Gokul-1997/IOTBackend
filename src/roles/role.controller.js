@@ -1,6 +1,16 @@
 const sendError = require('../utils/controller-error');
 const svc = require('./role.service');
 
+function roleActor(req) {
+  if (!req.user.is_snt_super || req.query?.company_id === undefined) return req.user;
+  const companyId = Number(req.query.company_id);
+  if (!/^[1-9]\d*$/.test(String(req.query.company_id)) || !Number.isSafeInteger(companyId) || companyId > 2147483647) {
+    throw { status: 400, message: 'Select a valid company' };
+  }
+  req.auditCompanyId = companyId;
+  return { ...req.user, company_id: companyId, manage_company_roles: true };
+}
+
 exports.seedPages = async (req, res) => {
   try {
     res.json(await svc.seedPagePermissions());
@@ -14,7 +24,7 @@ exports.seedPages = async (req, res) => {
 exports.create = async (req, res) => {
   try {
     const { role_name, description, permission_ids } = req.body || {};
-    res.status(201).json(await svc.create({ role_name, description, permission_ids }, req.user));
+    res.status(201).json(await svc.create({ role_name, description, permission_ids }, roleActor(req)));
   } catch (err) {
     return sendError(err, req, res);
   }
@@ -23,7 +33,7 @@ exports.create = async (req, res) => {
 exports.copy = async (req, res) => {
   try {
     const { role_name, description } = req.body || {};
-    res.status(201).json(await svc.copy(Number(req.params.id), { role_name, description }, req.user));
+    res.status(201).json(await svc.copy(Number(req.params.id), { role_name, description }, roleActor(req)));
   } catch (err) {
     return sendError(err, req, res);
   }
@@ -31,10 +41,7 @@ exports.copy = async (req, res) => {
 
 exports.list = async (req, res) => {
   try {
-    res.json(await svc.list({
-      company_id:   req.user.company_id,
-      is_snt_super: req.user.is_snt_super
-    }));
+    res.json(await svc.list(roleActor(req)));
   } catch (err) {
     return sendError(err, req, res);
   }
@@ -42,7 +49,7 @@ exports.list = async (req, res) => {
 
 exports.getById = async (req, res) => {
   try {
-    res.json(await svc.getById(req.params.id, req.user));
+    res.json(await svc.getById(req.params.id, roleActor(req)));
   } catch (err) {
     return sendError(err, req, res);
   }
@@ -51,7 +58,7 @@ exports.getById = async (req, res) => {
 exports.update = async (req, res) => {
   try {
     const { role_name, description } = req.body || {};
-    res.json(await svc.update(req.params.id, { role_name, description }, req.user));
+    res.json(await svc.update(req.params.id, { role_name, description }, roleActor(req)));
   } catch (err) {
     return sendError(err, req, res);
   }
@@ -59,10 +66,7 @@ exports.update = async (req, res) => {
 
 exports.listPermissions = async (req, res) => {
   try {
-    res.json(await svc.listPermissions({
-      company_id: req.user.company_id,
-      is_snt_super: req.user.is_snt_super
-    }));
+    res.json(await svc.listPermissions(roleActor(req)));
   } catch (err) {
     return sendError(err, req, res);
   }
@@ -70,10 +74,7 @@ exports.listPermissions = async (req, res) => {
 
 exports.assignPermissions = async (req, res) => {
   try {
-    // role.service.js now derives company scoping from the actor itself —
-    // and checks the role belongs to them — rather than trusting a
-    // precomputed company_id with no ownership check behind it.
-    await svc.assignPermissions(req.params.id, req.body.permission_ids, req.user);
+    await svc.assignPermissions(req.params.id, req.body.permission_ids, roleActor(req));
     res.json({ success: true });
   } catch (err) {
     return sendError(err, req, res);
@@ -82,7 +83,7 @@ exports.assignPermissions = async (req, res) => {
 
 exports.remove = async (req, res) => {
   try {
-    await svc.remove(req.params.id, req.user);
+    await svc.remove(req.params.id, roleActor(req));
     res.json({ success: true });
   } catch (err) {
     return sendError(err, req, res);
@@ -91,8 +92,16 @@ exports.remove = async (req, res) => {
 
 exports.assign = async (req, res) => {
   try {
-    await svc.assign(req.params.id, req.body.role_ids, req.user);
+    await svc.assign(req.params.id, req.body.role_ids, roleActor(req));
     res.json({ success: true });
+  } catch (err) {
+    return sendError(err, req, res);
+  }
+};
+
+exports.members = async (req, res) => {
+  try {
+    res.json(await svc.listMembers(roleActor(req)));
   } catch (err) {
     return sendError(err, req, res);
   }
