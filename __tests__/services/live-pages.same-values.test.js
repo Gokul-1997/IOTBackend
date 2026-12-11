@@ -19,8 +19,8 @@ jest.mock('../../src/db', () => ({
 const svc = require('../../src/dashboard/dashboard.service');
 
 const PHOTO = '/api/files/companies/4/images/operators/6b1f8f2e-2b1c-4c1e-9a7a-3f0b9d2c1e44.png';
-const LIST_JOB = /SELECT j\.machine_id, j\.part_name, j\.component_id, c\.part_number, j\.target_qty\s+FROM machine_current_job j/;
-const PAGE_JOB = /FROM machine_current_job j\s+LEFT JOIN components c ON c\.id = j\.component_id\s+WHERE j\.machine_id = \$1/;
+const LIST_JOB = /FROM machine_current_job j\s+LEFT JOIN components c ON[^\n]+\s+WHERE j\.machine_id=ANY/;
+const PAGE_JOB = /FROM machine_current_job j\s+LEFT JOIN components c ON[^\n]+\s+WHERE j\.machine_id = \$1/;
 
 function given(partNumber) {
   answers.length = 0; calls.length = 0;
@@ -60,6 +60,85 @@ test('both Live views use the reported component without borrowing another part�
     .toEqual([[4, [25]], [4, [25]]]);
 });
 
+test('legacy program comments cannot replace the configured current part or remove its number', async () => {
+  given('PN-45-1002');
+  answers.push([/FROM machine_component_state/, [{
+    machine_id: 25, component_id: null, details: { part_name: 'DIA20X45DEG CH', part_number: null }
+  }]]);
+  const { card, page } = await bothPages();
+  expect(card).toMatchObject({ part_name: 'Turbine housing', part_number: 'PN-45-1002', reported_component: null });
+  expect(page.job).toMatchObject({ part_name: 'Turbine housing', part_number: 'PN-45-1002', reported_component: null });
+});
+
+test('both Live views apply scheduled breaks once to a verified first-part cycle', async () => {
+  jest.useFakeTimers().setSystemTime(new Date('2026-12-11T05:00:00Z'));
+  try {
+    given('PN-45-1002');
+    Object.assign(answers[0][1][0], { start_time: '08:00:00', end_time: '16:00:00', break_minutes: 30 });
+    const reasonAt = Date.parse('2026-12-11T02:45:00Z') / 1000;
+    const setting_cycle = { observed_cycle_reason_at: reasonAt, observed_cycle_started_at: reasonAt + 10,
+      observed_cycle_completed_at: reasonAt + 610, observed_cycle_shift_id: 1, observed_cycle_time_seconds: 600 };
+    const details = { part_name: 'Valve body', part_number: '00452-A', observed_cycle_samples: [setting_cycle] };
+    const observation = { machine_id: 25, component_id: 19, setting_cycle, details };
+    answers.push([/FROM machine_component_state/, [observation]]);
+    const expected = { target_qty: 45, target_basis: 'first_cycle_after_setting' };
+    const { card, page } = await bothPages();
+    expect(card).toMatchObject(expected);
+    expect(page.job).toMatchObject(expected);
+
+    observation.setting_cycle = null;
+    expect((await bothPages()).card).toMatchObject({ target_qty: 0, target_basis: null });
+    details.cycle_time_seconds = 900;
+    expect((await bothPages()).page.job).toMatchObject({ target_qty: 30, target_basis: 'standard_cycle' });
+    details.target = 67;
+    expect((await bothPages()).card).toMatchObject({ target_qty: 67, target_basis: 'configured' });
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test('a verified sample from yesterday’s shift cannot set today’s target', async () => {
+  const { shiftTarget } = require('../../src/lib/shift-target');
+  const reasonAt = Date.parse('2026-12-10T02:45:00Z') / 1000;
+  const part = { part_number: '00452-A', setting_cycle: {
+    observed_cycle_reason_at: reasonAt, observed_cycle_started_at: reasonAt + 10,
+    observed_cycle_completed_at: reasonAt + 610, observed_cycle_shift_id: 1, observed_cycle_time_seconds: 600
+  } };
+  const window = { from: '2026-12-11T08:00:00+05:30', to: '2026-12-11T16:00:00+05:30', shiftId: 1, breakMinutes: 30 };
+  expect(shiftTarget(part, window)).toEqual({ quantity: null, basis: null });
+  expect(shiftTarget({ ...part, cycle_time_seconds: 600 }, { ...window, breakMinutes: 480 }))
+    .toEqual({ quantity: 0, basis: 'standard_cycle' });
+});
+
+test('a numbered observation uses the matched master labels and keeps the assigned job target', async () => {
+  given('00452-A');
+  const details = { part_name: 'A controller label', part_number: '00452-a', operation_number: 'OP20', target: 480 };
+  answers.push([/FROM machine_component_state/, [{
+    machine_id: 25, component_id: 7, part_name: 'Valve body', part_number: '00452-A', operation_number: 'OP20', details
+  }]]);
+  const { card, page } = await bothPages();
+  expect(card).toMatchObject({ part_name: 'Valve body', part_number: '00452-A', target_qty: 60 });
+  expect(page.job).toMatchObject({ part_name: 'Valve body', part_number: '00452-A', target_qty: 60 });
+  for (const { text } of calls.filter(c => /FROM machine_component_state/.test(c.text))) {
+    expect(text).toContain('c.company_id = s.company_id AND c.machine_id = s.machine_id');
+    expect(text).toContain('candidate.id = s.component_id OR candidate.matches = 1');
+  }
+});
+
+test('an older conflicting observation does not hide the newly assigned part', async () => {
+  given('PN-45-1002');
+  for (const [query, jobs] of answers) {
+    if (query === LIST_JOB || query === PAGE_JOB) jobs[0].started_at = '2026-12-11T04:00:00.000Z';
+  }
+  answers.push([/FROM machine_component_state/, [{
+    machine_id: 25, component_id: 19, device_time: Date.parse('2026-12-11T03:58:00.000Z') / 1000,
+    details: { part_name: 'Valve body', part_number: '00452-A' }
+  }]]);
+  const { card, page } = await bothPages();
+  expect(card).toMatchObject({ part_name: 'Turbine housing', part_number: 'PN-45-1002', reported_component: null });
+  expect(page.job).toMatchObject({ part_name: 'Turbine housing', part_number: 'PN-45-1002', reported_component: null });
+});
+
 /* 3 Dec 2026, the user: "operator photo added but the dashboard shows the name, not the photo". */
 test('the card and the machine page carry the operator\u2019s photo with the name; none is null', async () => {
   given('PN-45-1002');
@@ -92,8 +171,8 @@ test('the card reads the part number from the job\'s own component, for the mach
   const jobs = calls.filter(c => /FROM machine_current_job/.test(c.text));
   expect(jobs).toHaveLength(1);
   const [q] = jobs;
-  expect(q.text).toMatch(/LEFT JOIN components c ON c\.id = j\.component_id/);
-  expect(q.params).toEqual([[25]]);
+  expect(q.text).toMatch(/LEFT JOIN components c ON c\.id = j\.component_id AND c\.company_id = j\.company_id AND c\.machine_id = j\.machine_id/);
+  expect(q.params).toEqual([[25], 4]);
   expect(dashboard.machines[0].target_qty).toBe(60);
 });
 

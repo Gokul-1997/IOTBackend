@@ -5,6 +5,7 @@ const { machineOrder } = require('../lib/machine-order');
 const energyStore = require('./energy-store');
 const { getLegacyMachineEnergy } = require('./legacy-machine-energy');
 const { shiftLabel } = require('../lib/shift-label');
+const { shiftTarget } = require('../lib/shift-target');
 
 /** Return a Date whose .getFullYear/.getHours/… reflect IST, regardless of server TZ */
 function nowIST() {
@@ -17,8 +18,8 @@ function toDateStr(d) {
 }
 
 function timeToMinutes(t) {
-  const [h, m] = t.split(':').map(Number);
-  return h * 60 + m;
+  const [h, m, s = 0] = t.split(':').map(Number);
+  return h * 60 + m + s / 60;
 }
 
 function calculateDuration(startMin, endMin) {
@@ -60,25 +61,91 @@ function lastDowntimeOf(row) {
 
 async function reportedComponents(companyId, plantId, machineIds) {
   const { rows } = await db.query(`
-    SELECT s.machine_id, s.component_id, s.details
+    SELECT s.machine_id, s.device_time, s.details, verified.sample AS setting_cycle,
+           c.id AS component_id, c.part_name, c.part_number, c.operation_number, c.target,
+           EXTRACT(EPOCH FROM c.cycle_time) AS cycle_time_seconds, c.multiplication_factor
       FROM machine_component_state s
       JOIN machines m ON m.id = s.machine_id AND m.company_id = s.company_id
         AND m.plant_id IS NOT DISTINCT FROM s.plant_id
-     WHERE s.company_id = $1 AND s.machine_id = ANY($2::int[]) AND s.details IS NOT NULL${entityPlantSql('s', plantId, companyId)}
+      LEFT JOIN LATERAL (
+        SELECT candidate.*
+          FROM (
+            SELECT c.id, c.part_name, c.part_number, c.operation_number, c.target, c.cycle_time, c.multiplication_factor,
+                   COUNT(*) OVER () AS matches
+              FROM components c
+             WHERE c.company_id = s.company_id AND c.machine_id = s.machine_id
+               AND lower(btrim(c.part_number)) = lower(btrim(s.details->>'part_number'))
+               AND (NULLIF(btrim(s.details->>'operation_number'), '') IS NULL
+                    OR lower(btrim(c.operation_number)) = lower(btrim(s.details->>'operation_number')))
+          ) candidate
+         WHERE candidate.id = s.component_id OR candidate.matches = 1
+         LIMIT 1
+      ) c ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT candidate.sample
+        FROM jsonb_array_elements(
+          CASE WHEN jsonb_typeof(s.details->'observed_cycle_samples') = 'array'
+               THEN s.details->'observed_cycle_samples' ELSE '[]'::jsonb END
+        ) WITH ORDINALITY AS candidate(sample, position)
+        WHERE EXISTS (
+          SELECT 1
+          FROM downtime_events e
+          JOIN downtime_reasons r ON r.id = e.downtime_reason_id
+            AND (r.company_id = s.company_id OR r.company_id IS NULL)
+          WHERE e.company_id = s.company_id AND e.machine_id = s.machine_id AND e.source = 'controller'
+            AND e.controller_reason_code = candidate.sample->>'observed_cycle_reason_code'
+            AND (e.shift_id IS NULL OR e.shift_id::text = candidate.sample->>'observed_cycle_shift_id')
+            AND LOWER(REGEXP_REPLACE(BTRIM(r.name), '[[:space:]_-]+', '', 'g')) IN ('setting', 'setup')
+            AND e.ended_at = to_timestamp(CASE
+              WHEN (candidate.sample->>'observed_cycle_started_at') ~ '^[0-9]{1,11}$'
+              THEN (candidate.sample->>'observed_cycle_started_at')::double precision END)
+            AND e.started_at <= to_timestamp(CASE
+              WHEN (candidate.sample->>'observed_cycle_reason_at') ~ '^[0-9]{1,11}$'
+              THEN (candidate.sample->>'observed_cycle_reason_at')::double precision END)
+        )
+        ORDER BY candidate.position
+        LIMIT 1
+      ) verified ON TRUE
+     WHERE s.company_id = $1 AND s.machine_id = ANY($2::int[])
+       AND NULLIF(btrim(s.details->>'part_number'), '') IS NOT NULL${entityPlantSql('s', plantId, companyId)}
   `, [companyId, machineIds]);
-  return new Map(rows.map(row => [row.machine_id, row]));
+  return new Map(rows.map(row => [Number(row.machine_id), row]));
 }
 
+const partLabel = value => {
+  const text = typeof value === 'string' ? value.trim() : '';
+  return text && !/^(-+|n\/a|unknown)$/i.test(text) ? text : null;
+};
+const partKey = value => partLabel(value)?.toLowerCase() ?? null;
+const positive = (...values) => values.find(value => Number(value) > 0) ?? null;
+
 function liveComponent(job, reported) {
-  if (!reported) return job || {};
-  const sameComponent = reported.component_id != null && reported.component_id === job?.component_id;
-  const { details } = reported;
+  const details = reported?.details;
+  const partNumber = partLabel(details?.part_number);
+  // Legacy controller comments can look like names without identifying the part.
+  if (!partNumber) return job || {};
+  const sameComponent = job?.component_id != null && (reported.component_id != null
+    ? reported.component_id === job.component_id
+    : partKey(job.part_number) === partKey(partNumber) && partKey(job.operation_number) === partKey(details.operation_number));
+  // A previous observation may remain until the controller next reports a change.
+  const identityObservedAt = Number(details.identity_observed_at ?? reported.device_time);
+  if (!sameComponent && job?.started_at && identityObservedAt > 0 &&
+      identityObservedAt * 1000 < new Date(job.started_at).getTime()) return job;
+  const assigned = sameComponent ? job : null;
+  const sample = reported.setting_cycle;
+  const settingCycle = assigned?.started_at &&
+    Number(sample?.observed_cycle_reason_at) * 1000 < new Date(assigned.started_at).getTime() ? null : sample;
+  const { observed_cycle_samples: _samples, identity_observed_at: _identity, ...publicDetails } = details;
   return {
-    part_name: details.part_name,
-    part_number: details.part_number,
-    component_id: reported.component_id,
-    target_qty: details.target ?? (sameComponent ? job.target_qty ?? job.target : null),
-    reported_component: details
+    part_name: partLabel(reported.part_name) ?? partLabel(assigned?.part_name) ?? partLabel(details.part_name),
+    part_number: partLabel(reported.part_number) ?? partLabel(assigned?.part_number) ?? partNumber,
+    operation_number: partLabel(reported.operation_number) ?? partLabel(assigned?.operation_number) ?? partLabel(details.operation_number),
+    component_id: reported.component_id ?? assigned?.component_id ?? null,
+    target_qty: positive(assigned?.target_qty, assigned?.target, details.target, reported.target),
+    cycle_time_seconds: positive(assigned?.cycle_time_seconds, details.cycle_time_seconds, reported.cycle_time_seconds),
+    multiplication_factor: assigned?.multiplication_factor ?? details.multiplication_factor ?? reported.multiplication_factor ?? null,
+    reported_component: publicDetails,
+    setting_cycle: settingCycle
   };
 }
 
@@ -142,8 +209,7 @@ exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
 
   const shiftDurationMinutes = calculateDuration(startMin, endMin);
 
-  const shiftEnd = new Date(shiftStart);
-  shiftEnd.setMinutes(shiftEnd.getMinutes() + shiftDurationMinutes);
+  const shiftEnd = new Date(shiftStart.getTime() + Math.round(shiftDurationMinutes * 60_000));
 
   const effectiveNow = realNow > shiftEnd ? shiftEnd : realNow;
 
@@ -209,12 +275,16 @@ exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
   /* ================= CURRENT JOB ================= */
 
   const { rows: jobRows } = await db.query(`
-    SELECT j.machine_id, j.part_name, j.component_id, c.part_number, j.target_qty
+    SELECT j.machine_id, COALESCE(NULLIF(btrim(c.part_name), ''), j.part_name) AS part_name,
+           j.component_id, c.part_number, c.operation_number, j.target_qty, j.started_at,
+           COALESCE(j.cycle_time_seconds, EXTRACT(EPOCH FROM c.cycle_time)) AS cycle_time_seconds,
+           c.multiplication_factor
     FROM machine_current_job j
-    LEFT JOIN components c ON c.id = j.component_id
+    LEFT JOIN components c ON c.id = j.component_id AND c.company_id = j.company_id AND c.machine_id = j.machine_id
     WHERE j.machine_id=ANY($1)
+    AND j.company_id=$2
     AND j.is_active=TRUE
-  `, [machineIds]);
+  `, [machineIds, company_id]);
 
   const jobMap = {};
   jobRows.forEach(r => {
@@ -325,7 +395,7 @@ exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
 
     const live = liveMap[m.id] || {};
     const prod = prodMap[m.id] || {};
-    const job  = liveComponent(jobMap[m.id], reported.get(m.id));
+    const job  = liveComponent(jobMap[m.id], reported.get(Number(m.id)));
 
     const rawStatus     = (live.machine_status || '').toUpperCase();
     const alarm         = !!live.alarm; // handles boolean true, integer 1, string "true"
@@ -398,7 +468,7 @@ exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
      * Example: 12hr shift, 1hr break → plannedMinutes=660
      *   achieved=35, target=60 → utilization = 35/60×100 = 58.33%
      *
-     * target_qty comes from the machine's current job.
+     * The target is saved for the job or estimated from scheduled production time.
      * achieved comes from parts_count (machine shift counter).
      *
      * FALLBACK: if no target is set (target=0), fall back to
@@ -422,7 +492,10 @@ exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
 
     /* ================= UTILIZATION ================= */
 
-    const target = Number(job.target_qty) || 0;
+    const targetPlan = shiftTarget(job, {
+      shiftId: shift.id, from: shiftStart, to: shiftEnd, breakMinutes: shift.break_minutes
+    });
+    const target = targetPlan.quantity ?? 0;
 
     const _rawUtil = target > 0
       ? (achieved * 100) / target
@@ -462,6 +535,7 @@ exports.dashboard = async (plant_id, company_id, pageOptions = null) => {
       utilization,
 
       target_qty: target,
+      target_basis: targetPlan.basis,
 
       achieved_qty: achieved
     });
@@ -499,7 +573,7 @@ exports.machineDetail = async (plantId, machineId, companyId) => {
     /* ================= CURRENT SHIFT ================= */
  
     const { rows: shiftRows } = await db.query(`
-      SELECT id, shift_code, shift_name, start_time, end_time
+      SELECT id, shift_code, shift_name, start_time, end_time, break_minutes
       FROM shifts
       WHERE company_id = $1${sharedEntityPlantSql('shifts', plantId, companyId)}
       AND is_active = true
@@ -545,8 +619,7 @@ exports.machineDetail = async (plantId, machineId, companyId) => {
       const endMinD   = timeToMinutes(shift.end_time);
       const durationD = calculateDuration(startMinD, endMinD);
  
-      detailShiftEnd = new Date(detailShiftStart);
-      detailShiftEnd.setMinutes(detailShiftEnd.getMinutes() + durationD);
+      detailShiftEnd = new Date(detailShiftStart.getTime() + Math.round(durationD * 60_000));
     }
  
     /* ================= OPERATOR ================= */
@@ -579,18 +652,21 @@ exports.machineDetail = async (plantId, machineId, companyId) => {
  
     const { rows: jobDetailRows } = await db.query(`
       SELECT
-        j.part_name,
+        COALESCE(NULLIF(btrim(c.part_name), ''), j.part_name) AS part_name,
         j.component_id,
         c.part_number,
+        c.operation_number,
         c.cycle_time,
+        j.started_at,
+        COALESCE(j.cycle_time_seconds, EXTRACT(EPOCH FROM c.cycle_time)) AS cycle_time_seconds,
         j.target_qty AS target,
         COALESCE(c.multiplication_factor, 1) AS multiplication_factor
       FROM machine_current_job j
-      LEFT JOIN components c ON c.id = j.component_id
-      WHERE j.machine_id = $1
+      LEFT JOIN components c ON c.id = j.component_id AND c.company_id = j.company_id AND c.machine_id = j.machine_id
+      WHERE j.machine_id = $1 AND j.company_id = $2
         AND j.is_active = TRUE
       LIMIT 1
-    `, [machineId]);
+    `, [machineId, companyId]);
 
     const component = jobDetailRows[0] || null;
     const reported = await reportedComponents(companyId, plantId, [machineId]);
@@ -871,6 +947,10 @@ exports.machineDetail = async (plantId, machineId, companyId) => {
       return `${h}:${m}:${s}`;
     };
 
+    const targetPlan = shiftTarget(shownPart, {
+      shiftId: shift?.id, from: detailShiftStart, to: detailShiftEnd, breakMinutes: shift?.break_minutes
+    });
+
     /* ================= RESPONSE ================= */
 
     return {
@@ -900,7 +980,8 @@ exports.machineDetail = async (plantId, machineId, companyId) => {
         component_id: shownPart.part_number || shownPart.component_id || '--',
         // "Part No" on this page and on the Live Dashboard card alike (the user, 25 Oct 2026)
         part_number:  shownPart.part_number || null,
-        target_qty:   shownPart.target_qty ?? shownPart.target ?? 0,
+        target_qty:   targetPlan.quantity ?? 0,
+        target_basis: targetPlan.basis,
         reported_component: shownPart.reported_component || null,
         achieved_qty: achievedBase,
         cycle_time: shownPart.reported_component

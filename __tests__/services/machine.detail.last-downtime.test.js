@@ -14,8 +14,8 @@ jest.mock('../../src/db', () => ({
 const service = require('../../src/dashboard/dashboard.service');
 
 const NOW = Date.parse('2026-11-24T12:00:00+05:30');
-const SHIFT = /SELECT id, shift_code, shift_name, start_time, end_time\s+FROM shifts/;
-const LAST = /FROM downtime_events e\s+JOIN downtime_reasons r/;
+const SHIFT = /SELECT id, shift_code, shift_name, start_time, end_time, break_minutes\s+FROM shifts/;
+const LAST = /FROM downtime_events e\s+JOIN downtime_reasons r[\s\S]*ORDER BY e\.started_at DESC, e\.id DESC/;
 const morning = { id: 5, shift_code: 'S1', shift_name: 'Morning', start_time: '08:00:00', end_time: '20:00:00' };
 
 function given({ shift = [morning], last = [] } = {}) {
