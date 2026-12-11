@@ -25,8 +25,14 @@ const APP_MODULES = [
      single live-dashboard widget through the old guard for all nine. */
   { key: 'analytics-factory',     label: 'Factory Overall',        group: 'Analytics', actions: ['view'] },
   { key: 'analytics-maintenance', label: 'Machine Health',        group: 'Analytics', actions: ['view'] },
-  { key: 'analytics-preventive',  label: 'Schedule · Breakdown',  group: 'Analytics', actions: ['view'] },
-  { key: 'analytics-periodic',    label: 'Schedule',  group: 'Analytics', actions: ['view', 'export'] },
+  { key: 'analytics-preventive', label: 'Schedule · Breakdown', group: 'Analytics',
+    actions: ['view', 'rules', 'edit', 'delete', 'generate'],
+    actionLabels: { view: 'View breakdown tickets', rules: 'View alarm rules', edit: 'Add or edit alarm rules',
+      delete: 'Remove alarm rules', generate: 'Run breakdown rules now' } },
+  { key: 'analytics-periodic', label: 'Schedule', group: 'Analytics',
+    actions: ['view', 'export', 'edit', 'delete', 'generate'],
+    actionLabels: { view: 'View schedules and tickets', edit: 'Add or edit schedules',
+      delete: 'Stop schedules', generate: 'Run schedules now' } },
   { key: 'analytics-alarms',      label: 'Alarms Dashboard',      group: 'Analytics', actions: ['view', 'export'] },
   { key: 'analytics-downtime',    label: 'Downtime Analysis',      group: 'Analytics', actions: ['view', 'export'] },
   { key: 'analytics-operators',   label: 'Operator Performance',   group: 'Analytics', actions: ['view', 'export'] },
@@ -39,7 +45,9 @@ const APP_MODULES = [
 
   // ── OEE & Reports (widget-level control) ──
   { key: 'oee-reports',    label: 'OEE Reports',      group: 'Main',   actions: ['view', 'oee', 'availability', 'performance', 'quality', 'export'] },
-  { key: 'reports',        label: 'Reports',          group: 'Main',   actions: ['view', 'kpi', 'export'] },
+  { key: 'reports',          label: 'Production Report', group: 'Analytics', actions: ['view', 'kpi', 'export'] },
+  { key: 'oee-hourly-report', label: 'Hourly OEE Report', group: 'Analytics', actions: ['view', 'kpi', 'export'] },
+  { key: 'shift-oee-report', label: 'Shift OEE Report',   group: 'Analytics', actions: ['view', 'kpi', 'export'] },
   { key: 'charts',         label: 'Charts',           group: 'Main',   actions: ['view', 'partwise-chart', 'hourly-chart'] },
 
   // ── Quality (widget-level) ──
@@ -60,7 +68,10 @@ const APP_MODULES = [
   { key: 'maintenance',       label: 'Maintenance',       group: 'Main', actions: ['view', 'create', 'edit', 'delete'] },
   { key: 'maintenance-report', label: 'Maintenance Report', group: 'Analytics', actions: ['view', 'export'] },
   { key: 'alarms',            label: 'Alarms',            group: 'Main', actions: ['view', 'resolve'] },
-  { key: 'downtime',          label: 'Downtime',          group: 'Main', actions: ['view', 'create', 'edit', 'delete'] },
+  { key: 'downtime', label: 'Downtime', group: 'Main',
+    actions: ['view', 'create', 'create-reason', 'edit', 'delete'],
+    actionLabels: { create: 'Log downtime events', 'create-reason': 'Add reason codes',
+      edit: 'Edit reason codes', delete: 'Delete reason codes' } },
 
   // Program Transfer shipped with a route and a nav entry but no module
   // entry at all, so no page:programs:* key had ever existed and every
@@ -142,7 +153,7 @@ const ACTION_LABELS = {
   availability:      'Availability %',
   performance:       'Performance %',
   quality:           'Quality %',
-  export:            'Export (CSV/Excel)',
+  export:            'Export report',
   // Reports widgets
   kpi:               'KPI Summary Cards',
   // Charts widgets

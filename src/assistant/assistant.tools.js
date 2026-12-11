@@ -32,7 +32,7 @@ const { machineOrder } = require('../lib/machine-order');
 /** Pages whose figures a tool shows; the person needs one of them. */
 const ACCESS = {
   production: ['page:reports:view'],
-  oee: ['page:reports:view', 'page:oee-reports:view', 'page:analytics-oee:view'],
+  oee: ['page:shift-oee-report:view', 'page:oee-reports:view', 'page:analytics-oee:view'],
   status: ['page:dashboard:view', 'page:analytics-factory:view', 'page:dashboard:live:view'],
   alarms: ['page:alarms:view', 'page:analytics-alarms:view'],
   downtime: ['page:downtime:view', 'page:analytics-downtime:view'],
@@ -238,11 +238,12 @@ const TOOLS = {
       const k = d.kpis || {};
       const viewOnDashboard = ctx.can.oeeDashboard;
       const source = {
-        report: viewOnDashboard ? 'OEE Dashboard' : 'Shift OEE report', period: { from: p.from, to: p.to },
+        report: viewOnDashboard ? 'OEE Dashboard' : ctx.can.shiftOee ? 'Shift OEE report' : 'OEE summary',
+        period: { from: p.from, to: p.to },
         filters: { machine: machine?.name ?? null, shift: shift?.name ?? null },
         view: viewOnDashboard
           ? `/oee-dashboard?${query({ from: p.from, to: p.to, machine_id: machine?.id, shift_id: shift?.id })}`
-          : ctx.can.reports ? `/reports?${query({ tab: 'shift-oee', from: p.from, to: p.to, machine_id: machine?.id, shift_id: shift?.id })}` : null,
+          : ctx.can.shiftOee ? `/reports?${query({ tab: 'shift-oee', from: p.from, to: p.to, machine_id: machine?.id, shift_id: shift?.id })}` : null,
         download: ctx.can.oeeExport ? {
           path: '/dashboard/oee/export/xlsx',
           params: { from: p.from, to: p.to, machine_id: machine?.id, shift_id: shift?.id },
@@ -566,14 +567,15 @@ const TOOLS = {
 async function accessFor(user) {
   const allowed = async keys => !(await denialForAny(user, keys));
   const [reports, oee, status, alarms, downtime, maintenance, energy, programs,
-         oeeDashboard, reportsExport, oeeExport, liveDashboard, alarmDashboard, downtimeDashboard] = await Promise.all([
+         oeeDashboard, shiftOee, reportsExport, oeeExport, liveDashboard, alarmDashboard, downtimeDashboard] = await Promise.all([
     allowed(ACCESS.production), allowed(ACCESS.oee), allowed(ACCESS.status), allowed(ACCESS.alarms), allowed(ACCESS.downtime),
     allowed(ACCESS.maintenance), allowed(ACCESS.energy), allowed(ACCESS.programs),
-    allowed(['page:analytics-oee:view']), allowed(['page:reports:export']), allowed(['page:analytics-oee:export']),
+    allowed(['page:analytics-oee:view']), allowed(['page:shift-oee-report:view']),
+    allowed(['page:reports:export']), allowed(['page:analytics-oee:export']),
     allowed(['page:dashboard:view']), allowed(['page:analytics-alarms:view']), allowed(['page:analytics-downtime:view'])
   ]);
   return { company: true, reports, oee, status, alarms, downtime, maintenance, energy, programs,
-           oeeDashboard, reportsExport, oeeExport, liveDashboard, alarmDashboard, downtimeDashboard };
+           oeeDashboard, shiftOee, reportsExport, oeeExport, liveDashboard, alarmDashboard, downtimeDashboard };
 }
 
 /** The tools this person may use (the rest are not offered). Company details, names and help are everyone's. */

@@ -71,14 +71,10 @@ const DEFAULT_ROLES = [
       ...LIVE_FLOOR,
       ...some('analytics-maintenance', ['view']),
       ...some('analytics-alarms',      ['view', 'export']),
-      ...some('analytics-preventive',  ['view']),
-      ...some('analytics-periodic',    ['view', 'export']),
+      ...all('analytics-preventive'),
+      ...all('analytics-periodic'),
       ...some('analytics-energy',      ['view']),
       ...all('maintenance-report'),
-      /* The preventive and periodic screens raise tickets — "Generate due
-         tickets", the threshold and schedule forms — and those routes are
-         gated on page:maintenance (dashboard.routes.js). Without it the
-         dashboards open and every button on them returns 403. */
       ...all('maintenance')
     ]
   },

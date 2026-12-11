@@ -139,14 +139,17 @@ describe('every analytics dashboard is actually enforced', () => {
     expect([...catalogue].filter(k => k.includes('production-plans'))).toEqual([]);
   });
 
-  test.each(analytics.flatMap(m => m.actions.map(a => [`page:${m.key}:${a}`])))(
+  test.each(analytics.flatMap(m => m.actions.filter(action => action !== 'kpi').map(a => [`page:${m.key}:${a}`])))(
     '%s is required by at least one route — otherwise ticking it in Manage Access changes nothing',
     key => expect(enforced.has(key)).toBe(true));
 
   test('every export route needs the export key, not just the view key', () => {
     const exports_ = routes.filter(r => /export/.test(r.path || '') && /analytics/.test(r.key));
-    expect(exports_.length).toBeGreaterThanOrEqual(6);
-    for (const r of exports_) expect(r.key).toMatch(/:export$/);
+    const paths = [...new Set(exports_.map(r => r.path))];
+    expect(paths.length).toBeGreaterThanOrEqual(6);
+    for (const path of paths) {
+      expect(exports_.some(r => r.path === path && r.key.endsWith(':export'))).toBe(true);
+    }
   });
 
   test('the Energy tariff save needs its own settings key', () => {

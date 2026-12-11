@@ -58,6 +58,39 @@ test('a client-supplied plant cannot widen schedules and their total', async () 
   expect(res.body.data).toEqual([{ id: 1, machine_id: 7, title: 'Own plant' }]);
   expect(mockDb.calls()[0].params).toEqual([4, 8]);
   expect(mockDb.calls()[1].params).toEqual([4, 8, 20, 0]);
+  for (const call of mockDb.calls()) expect(call.text).toContain('ms.frequency IS NULL');
+});
+
+test('generic Maintenance access cannot create a recurring schedule', async () => {
+  mockDb.queueResponse(response([{ k: 0, allowed: true }]));
+  const res = await request(app('maintenance', 'maintenance')).post('/api/maintenance/schedules')
+    .send({ machine_id: 7, title: 'Weekly inspection', recurrence: 'WEEKLY', scheduled_at: '2026-10-14' });
+  expect(res.status).toBe(403);
+  expect(mockDb.calls().some(call => /INSERT INTO maintenance_schedules/.test(call.text))).toBe(false);
+});
+
+test.each([
+  ['post', '/periodic/schedules', ['page:analytics-periodic:view', 'page:maintenance:edit']],
+  ['delete', '/periodic/schedules/12', ['page:analytics-periodic:view', 'page:analytics-periodic:edit']],
+  ['post', '/periodic/run', ['page:analytics-periodic:view', 'page:analytics-periodic:edit']],
+  ['get', '/preventive/thresholds', ['page:analytics-preventive:view']],
+  ['post', '/preventive/thresholds', ['page:analytics-preventive:view', 'page:analytics-preventive:rules', 'page:maintenance:edit']],
+  ['delete', '/preventive/thresholds/12', ['page:analytics-preventive:view', 'page:analytics-preventive:rules', 'page:analytics-preventive:edit']]
+])('%s %s requires its own grant', async (method, path, permissions) => {
+  const user = fakeUser({ permissions, roles: ['MAINTENANCE'] });
+  await request(app('dashboard', 'dashboard', user))[method](`/api/dashboard${path}`).expect(403);
+  expect(mockDb.calls()).toHaveLength(0);
+});
+
+test.each([
+  ['/periodic/schedules', ['page:analytics-periodic:view', 'page:analytics-periodic:edit']],
+  ['/preventive/thresholds', ['page:analytics-preventive:view', 'page:analytics-preventive:rules', 'page:analytics-preventive:edit']]
+])('%s cannot stop a schedule or alarm rule through the edit action', async (path, permissions) => {
+  const user = fakeUser({ permissions, roles: ['MAINTENANCE'] });
+  const dashboard = app('dashboard', 'dashboard', user);
+  await request(dashboard).post(`/api/dashboard${path}`).send({ is_active: false }).expect(403);
+  await request(dashboard).post(`/api/dashboard${path}`).send({ is_active: 'false' }).expect(400);
+  expect(mockDb.calls()).toHaveLength(0);
 });
 
 test('a company admin retains company-wide access without extra scope queries', async () => {

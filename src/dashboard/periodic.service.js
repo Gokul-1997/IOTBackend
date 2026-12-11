@@ -524,7 +524,8 @@ exports.upsertSchedule = async ({
     try {
       await client.query('BEGIN');
       const { rows: [before] } = await client.query(
-        `SELECT next_due_at FROM maintenance_schedules WHERE id = $1 AND company_id = $2${plantSql('machine_id')} FOR UPDATE`,
+        `SELECT next_due_at FROM maintenance_schedules
+         WHERE id = $1 AND company_id = $2 AND frequency IS NOT NULL${plantSql('machine_id')} FOR UPDATE`,
         [id, company_id]);
       if (!before) throw httpError('Schedule not found or access denied', 404);
       const { rows } = await client.query(
@@ -583,7 +584,7 @@ exports.deleteSchedule = async ({ id, company_id }) => {
     const { rowCount } = await client.query(
       `UPDATE maintenance_schedules
           SET is_active = FALSE, updated_at = NOW()
-        WHERE id = $1 AND company_id = $2${plantSql('machine_id')}`,
+        WHERE id = $1 AND company_id = $2 AND frequency IS NOT NULL${plantSql('machine_id')}`,
       [id, company_id]
     );
     if (!rowCount) throw httpError('Schedule not found or access denied', 404);

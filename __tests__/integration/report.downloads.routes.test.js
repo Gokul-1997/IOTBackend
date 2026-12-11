@@ -61,7 +61,8 @@ beforeEach(async () => {
   resetDb();
   sendEmail.mockClear();
   mailer._running.clear();
-  mockUser = { id: 2, company_id: 5, username: 'gokul', permissions: ['page:reports:view', 'page:reports:export'] };
+  mockUser = { id: 2, company_id: 5, username: 'gokul',
+    permissions: ['page:reports:view', 'page:reports:export', 'page:shift-oee-report:view', 'page:shift-oee-report:export'] };
   await require('../../src/redis').set('company_grants:5', '[]', 'EX', 60);
 });
 
@@ -102,6 +103,20 @@ describe('Quality Report permissions', () => {
       .buffer(true).parse(binary).expect(200);
     expect(res.body.subarray(0, 5).toString()).toBe('%PDF-');
   });
+});
+
+test('Hourly OEE is independently viewable and exportable', async () => {
+  mockUser.permissions = ['page:oee-hourly-report:view', 'page:oee-hourly-report:export'];
+  const date = { date_from: '2026-10-21', date_to: '2026-10-21' };
+  mockDb.queueResponse(rows([]), rows([]));
+  await request(app).get('/api/reports/oee-hourly-data').query(date).expect(200);
+  await request(app).get('/api/reports/hourly-oee').query({ ...date, format: 'csv' }).expect(200);
+  await request(app).get('/api/reports/production-data').query(date).expect(403);
+  await request(app).get('/api/reports/shift-oee-data').query(date).expect(403);
+  await request(app).get('/api/reports/columns').query({ type: 'shift-oee' }).expect(403);
+  await require('../../src/redis').set('company_grants:5', JSON.stringify(['page:oee-hourly-report:view']), 'EX', 60);
+  await request(app).get('/api/reports/hourly-oee').query({ ...date, format: 'csv' }).expect(403);
+  expect(mockDb.calls()).toHaveLength(2);
 });
 
 describe('a small report downloads as the screen shows it', () => {
@@ -177,7 +192,7 @@ describe('what is refused before anything is read', () => {
   });
 
   test('downloading needs Export', async () => {
-    mockUser.permissions = ['page:reports:view'];
+    mockUser.permissions = ['page:shift-oee-report:view', 'page:reports:export'];
     const res = await request(app).get('/api/reports/shift-oee').query({ date_from: '2026-10-21', date_to: '2026-10-21' });
     expect(res.status).toBe(403);
   });
