@@ -114,6 +114,16 @@ describe('job.service.getCurrentJobs', () => {
     expect(sql).toMatch(/j\.is_active = TRUE/);
   });
 
+  test('takes current part details from the same machine’s linked master component', async () => {
+    queue([{ job_id: 1, part_name: 'Turbine housing', part_number: 'PN-45-1002', operation_number: 'OP20' }], 1);
+    const { data } = await svc.getCurrentJobs(company_id);
+
+    const sql = mockDb.calls()[0].text;
+    expect(sql).toContain("COALESCE(NULLIF(btrim(c.part_name), ''), j.part_name) AS part_name");
+    expect(sql).toContain('LEFT JOIN components c ON c.id = j.component_id AND c.company_id = j.company_id AND c.machine_id = j.machine_id');
+    expect(data[0]).toMatchObject({ part_name: 'Turbine housing', part_number: 'PN-45-1002', operation_number: 'OP20' });
+  });
+
   test('paginates on the same terms as the history', async () => {
     queue([{ job_id: 1 }], 12);
 

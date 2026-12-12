@@ -61,7 +61,7 @@ function lastDowntimeOf(row) {
 
 async function reportedComponents(companyId, plantId, machineIds) {
   const { rows } = await db.query(`
-    SELECT s.machine_id, s.device_time, s.details, verified.sample AS setting_cycle,
+    SELECT s.machine_id, s.details, verified.sample AS setting_cycle,
            c.id AS component_id, c.part_name, c.part_number, c.operation_number, c.target,
            EXTRACT(EPOCH FROM c.cycle_time) AS cycle_time_seconds, c.multiplication_factor
       FROM machine_component_state s
@@ -116,7 +116,6 @@ const partLabel = value => {
   const text = typeof value === 'string' ? value.trim() : '';
   return text && !/^(-+|n\/a|unknown)$/i.test(text) ? text : null;
 };
-const partKey = value => partLabel(value)?.toLowerCase() ?? null;
 const positive = (...values) => values.find(value => Number(value) > 0) ?? null;
 
 function liveComponent(job, reported) {
@@ -124,26 +123,23 @@ function liveComponent(job, reported) {
   const partNumber = partLabel(details?.part_number);
   // Legacy controller comments can look like names without identifying the part.
   if (!partNumber) return job || {};
-  const sameComponent = job?.component_id != null && (reported.component_id != null
-    ? reported.component_id === job.component_id
-    : partKey(job.part_number) === partKey(partNumber) && partKey(job.operation_number) === partKey(details.operation_number));
-  // A previous observation may remain until the controller next reports a change.
-  const identityObservedAt = Number(details.identity_observed_at ?? reported.device_time);
-  if (!sameComponent && job?.started_at && identityObservedAt > 0 &&
-      identityObservedAt * 1000 < new Date(job.started_at).getTime()) return job;
-  const assigned = sameComponent ? job : null;
+  // The active job owns the part identity. Controller samples can supplement
+  // the job when the observation resolves to the same Master component.
+  if (job && (reported.component_id == null || reported.component_id !== job.component_id)) return job;
   const sample = reported.setting_cycle;
-  const settingCycle = assigned?.started_at &&
-    Number(sample?.observed_cycle_reason_at) * 1000 < new Date(assigned.started_at).getTime() ? null : sample;
+  const settingCycle = job?.started_at &&
+    Number(sample?.observed_cycle_reason_at) * 1000 < new Date(job.started_at).getTime() ? null : sample;
   const { observed_cycle_samples: _samples, identity_observed_at: _identity, ...publicDetails } = details;
   return {
-    part_name: partLabel(reported.part_name) ?? partLabel(assigned?.part_name) ?? partLabel(details.part_name),
-    part_number: partLabel(reported.part_number) ?? partLabel(assigned?.part_number) ?? partNumber,
-    operation_number: partLabel(reported.operation_number) ?? partLabel(assigned?.operation_number) ?? partLabel(details.operation_number),
-    component_id: reported.component_id ?? assigned?.component_id ?? null,
-    target_qty: positive(assigned?.target_qty, assigned?.target, details.target, reported.target),
-    cycle_time_seconds: positive(assigned?.cycle_time_seconds, details.cycle_time_seconds, reported.cycle_time_seconds),
-    multiplication_factor: assigned?.multiplication_factor ?? details.multiplication_factor ?? reported.multiplication_factor ?? null,
+    ...(job || {
+      part_name: partLabel(reported.part_name) ?? partLabel(details.part_name),
+      part_number: partLabel(reported.part_number) ?? partNumber,
+      operation_number: partLabel(reported.operation_number) ?? partLabel(details.operation_number),
+      component_id: reported.component_id ?? null
+    }),
+    target_qty: positive(job?.target_qty, job?.target, details.target, reported.target),
+    cycle_time_seconds: positive(job?.cycle_time_seconds, details.cycle_time_seconds, reported.cycle_time_seconds),
+    multiplication_factor: job?.multiplication_factor ?? details.multiplication_factor ?? reported.multiplication_factor ?? null,
     reported_component: publicDetails,
     setting_cycle: settingCycle
   };
@@ -984,9 +980,8 @@ exports.machineDetail = async (plantId, machineId, companyId) => {
         target_basis: targetPlan.basis,
         reported_component: shownPart.reported_component || null,
         achieved_qty: achievedBase,
-        cycle_time: shownPart.reported_component
-          ? (shownPart.reported_component.cycle_time_seconds ? { seconds: shownPart.reported_component.cycle_time_seconds } : null)
-          : component?.cycle_time || null
+        cycle_time: shownPart.cycle_time || (shownPart.cycle_time_seconds > 0
+          ? { seconds: Number(shownPart.cycle_time_seconds) } : null)
       },
 
       production: {

@@ -134,11 +134,14 @@ exports.getCurrentJobs = async (company_id, { page, limit, plant_id = null } = {
       m.id AS machine_id,
       m.machine_serial_no,
       j.id AS job_id,
-      j.part_name,
+      COALESCE(NULLIF(btrim(c.part_name), ''), j.part_name) AS part_name,
+      c.part_number,
+      c.operation_number,
       j.target_qty,
       j.started_at
     FROM machine_current_job j
     JOIN machines m ON m.id = j.machine_id
+    LEFT JOIN components c ON c.id = j.component_id AND c.company_id = j.company_id AND c.machine_id = j.machine_id
     ${where}
     ORDER BY j.started_at DESC, j.id DESC`;
 

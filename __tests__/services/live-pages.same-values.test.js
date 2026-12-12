@@ -22,7 +22,7 @@ const PHOTO = '/api/files/companies/4/images/operators/6b1f8f2e-2b1c-4c1e-9a7a-3
 const LIST_JOB = /FROM machine_current_job j\s+LEFT JOIN components c ON[^\n]+\s+WHERE j\.machine_id=ANY/;
 const PAGE_JOB = /FROM machine_current_job j\s+LEFT JOIN components c ON[^\n]+\s+WHERE j\.machine_id = \$1/;
 
-function given(partNumber) {
+function given(partNumber, activeJob = true) {
   answers.length = 0; calls.length = 0;
   answers.push(
     [/FROM shifts/, [{ id: 1, shift_code: 'DAY', start_time: '00:00:00', end_time: '23:59:59', break_minutes: 0 }]],
@@ -30,8 +30,8 @@ function given(partNumber) {
     [/FROM machines\s+WHERE id = \$1 AND company_id = \$2/, [{ id: 25, machine_serial_no: 'HMC - 7 - F', image_url: null }]],
     [/DISTINCT ON \(oma\.machine_id\)/, [{ machine_id: 25, operator_name: 'Bala Murugan', photo_url: PHOTO }]],
     [/SELECT o\.operator_name, o\.operator_code/, [{ operator_name: 'Bala Murugan', operator_code: 'EMP-25', photo_url: PHOTO }]],
-    [LIST_JOB, [{ machine_id: 25, part_name: 'Turbine housing', component_id: 7, part_number: partNumber, target_qty: 60 }]],
-    [PAGE_JOB, [{ part_name: 'Turbine housing', component_id: 7, part_number: partNumber, target: 60, multiplication_factor: 1 }]]
+    [LIST_JOB, activeJob ? [{ machine_id: 25, part_name: 'Turbine housing', component_id: 7, part_number: partNumber, target_qty: 60 }] : []],
+    [PAGE_JOB, activeJob ? [{ part_name: 'Turbine housing', component_id: 7, part_number: partNumber, target: 60, multiplication_factor: 1 }] : []]
   );
 }
 
@@ -49,8 +49,8 @@ test('the card and the machine page carry the same Part No', async () => {
   expect(card.operator_name).toBe(page.operator.operator_name);
 });
 
-test('both Live views use the reported component without borrowing another part’s target', async () => {
-  given('PN-45-1002');
+test('both Live views can use the reported component when there is no active job', async () => {
+  given(null, false);
   const details = { part_name: 'Valve body', part_number: '00452-A', operation_number: 'OP20' };
   answers.push([/FROM machine_component_state/, [{ machine_id: 25, component_id: 19, details }]]);
   const { card, page } = await bothPages();
@@ -78,8 +78,10 @@ test('both Live views apply scheduled breaks once to a verified first-part cycle
     const reasonAt = Date.parse('2026-12-11T02:45:00Z') / 1000;
     const setting_cycle = { observed_cycle_reason_at: reasonAt, observed_cycle_started_at: reasonAt + 10,
       observed_cycle_completed_at: reasonAt + 610, observed_cycle_shift_id: 1, observed_cycle_time_seconds: 600 };
-    const details = { part_name: 'Valve body', part_number: '00452-A', observed_cycle_samples: [setting_cycle] };
-    const observation = { machine_id: 25, component_id: 19, setting_cycle, details };
+    Object.assign(answers.find(([re]) => re === LIST_JOB)[1][0], { target_qty: null, started_at: '2026-12-11T02:40:00Z' });
+    Object.assign(answers.find(([re]) => re === PAGE_JOB)[1][0], { target: null, started_at: '2026-12-11T02:40:00Z' });
+    const details = { part_number: 'PN-45-1002', observed_cycle_samples: [setting_cycle] };
+    const observation = { machine_id: 25, component_id: 7, setting_cycle, details };
     answers.push([/FROM machine_component_state/, [observation]]);
     const expected = { target_qty: 45, target_basis: 'first_cycle_after_setting' };
     const { card, page } = await bothPages();
@@ -110,33 +112,41 @@ test('a verified sample from yesterday’s shift cannot set today’s target', a
     .toEqual({ quantity: 0, basis: 'standard_cycle' });
 });
 
-test('a numbered observation uses the matched master labels and keeps the assigned job target', async () => {
+test('a matching observation keeps the assigned master labels and target', async () => {
   given('00452-A');
-  const details = { part_name: 'A controller label', part_number: '00452-a', operation_number: 'OP20', target: 480 };
+  answers.find(([re]) => re === PAGE_JOB)[1][0].cycle_time = { minutes: 10 };
+  const details = { part_name: 'A controller label', part_number: '00452-a', operation_number: 'OP20',
+    target: 480, cycle_time_seconds: 300 };
   answers.push([/FROM machine_component_state/, [{
     machine_id: 25, component_id: 7, part_name: 'Valve body', part_number: '00452-A', operation_number: 'OP20', details
   }]]);
   const { card, page } = await bothPages();
-  expect(card).toMatchObject({ part_name: 'Valve body', part_number: '00452-A', target_qty: 60 });
-  expect(page.job).toMatchObject({ part_name: 'Valve body', part_number: '00452-A', target_qty: 60 });
+  expect(card).toMatchObject({ part_name: 'Turbine housing', part_number: '00452-A', target_qty: 60 });
+  expect(page.job).toMatchObject({ part_name: 'Turbine housing', part_number: '00452-A', target_qty: 60,
+    cycle_time: { minutes: 10 } });
   for (const { text } of calls.filter(c => /FROM machine_component_state/.test(c.text))) {
     expect(text).toContain('c.company_id = s.company_id AND c.machine_id = s.machine_id');
     expect(text).toContain('candidate.id = s.component_id OR candidate.matches = 1');
   }
 });
 
-test('an older conflicting observation does not hide the newly assigned part', async () => {
+test.each([
+  ['older', '2026-12-11T03:58:00.000Z'],
+  ['newer', '2026-12-11T04:02:00.000Z'],
+  ['undated', null]
+])('a conflicting %s observation cannot replace the active job', async (_age, observedAt) => {
   given('PN-45-1002');
   for (const [query, jobs] of answers) {
     if (query === LIST_JOB || query === PAGE_JOB) jobs[0].started_at = '2026-12-11T04:00:00.000Z';
   }
   answers.push([/FROM machine_component_state/, [{
-    machine_id: 25, component_id: 19, device_time: Date.parse('2026-12-11T03:58:00.000Z') / 1000,
-    details: { part_name: 'Valve body', part_number: '00452-A' }
+    machine_id: 25, component_id: 19,
+    details: { part_name: 'Valve body', part_number: '00452-A', target: 100,
+      identity_observed_at: observedAt == null ? null : Date.parse(observedAt) / 1000 }
   }]]);
   const { card, page } = await bothPages();
-  expect(card).toMatchObject({ part_name: 'Turbine housing', part_number: 'PN-45-1002', reported_component: null });
-  expect(page.job).toMatchObject({ part_name: 'Turbine housing', part_number: 'PN-45-1002', reported_component: null });
+  expect(card).toMatchObject({ part_name: 'Turbine housing', part_number: 'PN-45-1002', target_qty: 60, reported_component: null });
+  expect(page.job).toMatchObject({ part_name: 'Turbine housing', part_number: 'PN-45-1002', target_qty: 60, reported_component: null });
 });
 
 /* 3 Dec 2026, the user: "operator photo added but the dashboard shows the name, not the photo". */
