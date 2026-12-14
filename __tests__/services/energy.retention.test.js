@@ -1,6 +1,6 @@
 'use strict';
 
-jest.mock('../../src/dashboard/cache', () => ({ touch: jest.fn() }));
+jest.mock('../../src/dashboard/cache', () => ({ touchEnergy: jest.fn() }));
 const job = require('../../src/cron/energyRetention.job');
 const start = '2026-11-20 12:30:00.000125+00';
 const end = '2026-11-20 13:30:00.000125+00';

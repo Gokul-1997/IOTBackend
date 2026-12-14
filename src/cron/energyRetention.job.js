@@ -170,7 +170,7 @@ async function run({ pool = null, maxPolicies = 10, windowMs = HOUR, touchCache 
           if (result.skipped) continue;
           summary.policies++;
           summary.sweeps.push(result);
-          if (touchCache) require('../dashboard/cache').touch(policy.company_id);
+          if (touchCache) require('../dashboard/cache').touchEnergy(policy.company_id);
         } catch (error) {
           summary.errors.push({ company_id: policy.company_id, code: error.code || error.name });
         }

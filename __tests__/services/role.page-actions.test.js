@@ -25,7 +25,7 @@ describe('Quality — recording rejects and rework needs Edit', () => {
   const router = require('../../src/quality/quality.routes');
 
   test('POST /quality/entry requires page:quality:edit', () => {
-    expect(guardsOf(router, 'post', '/entry')).toEqual(['page:quality:edit']);
+    expect(guardsOf(router, 'post', '/entry')).toEqual(['page:quality:view', 'page:quality:edit']);
   });
 
   test('reading the Quality page requires its view permission', () => {
@@ -34,7 +34,7 @@ describe('Quality — recording rejects and rework needs Edit', () => {
 
   test('a role with Quality view only is refused; one with Edit gets through', async () => {
     const guard = router.stack.find(l => l.route?.path === '/entry').route.stack
-      .find(s => s.handle.requiredPermission).handle;
+      .find(s => s.handle.requiredPermission === 'page:quality:edit').handle;
     const res = () => ({ status(c) { this.code = c; return this; }, json(b) { this.body = b; return this; } });
 
     const viewOnly = res(); const next1 = jest.fn();

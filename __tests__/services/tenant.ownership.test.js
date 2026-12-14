@@ -8,6 +8,8 @@
  * refused with 404 before anything is read or written.
  */
 jest.mock('../../src/db', () => require('../helpers/mockDb').mockDb);
+// Each permission scenario supplies its own grants, including revocation.
+jest.mock('../../src/redis', () => ({ get: jest.fn(), set: jest.fn(), del: jest.fn() }));
 const { mockDb, resetDb } = require('../helpers/mockDb');
 const { ownedOrThrow } = require('../../src/lib/tenant');
 
@@ -171,15 +173,26 @@ describe('routes', () => {
 
   test('a company admin may save thresholds and periodic schedules on the company\'s grant', async () => {
     const router = require('../../src/dashboard/dashboard.routes');
-    for (const path of ['/preventive/thresholds', '/periodic/schedules']) {
-      const guard = routeOf(router, 'post', path).route.stack.find(s => s.handle.requiredPermission).handle;
-      expect(guard.requiredPermission).toBe('page:maintenance:edit');
-      mockDb.queueResponse({ rows: [{ permission_key: 'page:maintenance:edit' }] });   // the company's grants
-      const next = jest.fn();
+    for (const [path, keys] of [
+      ['/preventive/thresholds', ['page:analytics-preventive:view', 'page:analytics-preventive:rules', 'page:analytics-preventive:edit']],
+      ['/periodic/schedules', ['page:analytics-periodic:view', 'page:analytics-periodic:edit']]
+    ]) {
+      const guards = routeOf(router, 'post', path).route.stack.map(s => s.handle).filter(fn => fn.requiredPermission);
+      expect(guards.map(fn => fn.requiredPermission)).toEqual(keys);
+      const req = { user: { id: 1, company_id: 4, roles: ['COMPANY_ADMIN'], permissions: [] } };
       const res = { status: jest.fn(() => res), json: jest.fn() };
-      await guard({ user: { id: 1, company_id: 4, roles: ['COMPANY_ADMIN'], permissions: [] } }, res, next);
-      expect(res.status).not.toHaveBeenCalled();
-      expect(next).toHaveBeenCalled();
+      for (const guard of guards) {
+        mockDb.queueResponse({ rows: keys.map(permission_key => ({ permission_key })) });
+        const next = jest.fn();
+        await guard(req, res, next);
+        expect(res.status).not.toHaveBeenCalled();
+        expect(next).toHaveBeenCalled();
+      }
+      mockDb.queueResponse({ rows: keys.slice(0, -1).map(permission_key => ({ permission_key })) });
+      const denied = jest.fn();
+      await guards.at(-1)(req, res, denied);
+      expect(denied).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(403);
     }
   });
 });

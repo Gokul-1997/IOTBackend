@@ -6,6 +6,7 @@
 const express = require('express');
 const request = require('supertest');
 const errorMiddleware = require('../../src/middleware/error.middleware');
+const { productionLog } = require('../../src/lib/request-log');
 
 function appThrowing(err) {
   const app = express();
@@ -20,12 +21,23 @@ afterEach(() => logged.mockRestore());
 
 test('an unexpected error: a plain message and a reference, the details only in the log', async () => {
   const err = Object.assign(new Error('column "secret_col" does not exist'), { code: '42703' });
-  const res = await request(appThrowing(err)).get('/x');
+  const res = await request(appThrowing(err)).get('/x?token=private');
   expect(res.status).toBe(500);
   expect(res.body.message).toBe('Something went wrong on the server. Please try again.');
   expect(JSON.stringify(res.body)).not.toMatch(/secret_col|42703/);
   expect(res.body.ref).toMatch(/^[0-9a-f]{8}$/);
   expect(logged.mock.calls[0][0]).toContain(res.body.ref);
+  expect(logged.mock.calls[0][0]).not.toContain('private');
+});
+
+test('production timing logs failures and slow requests without identifiers or query strings', () => {
+  const req = { method: 'GET', route: {path: '/:id'}, originalUrl: '/612?token=private' };
+  const log = (statusCode, ms) => productionLog({'total-time': () => String(ms)}, req, {statusCode});
+  expect(log(200, 2999)).toBeNull();
+  expect(log(200, 3000)).toBe('GET /:id 200 3000 ms');
+  expect(log(403, 2)).toBe('GET /:id 403 2 ms');
+  delete req.route;
+  expect(log(404, 1)).toBe('GET (unmatched) 404 1 ms');
 });
 
 test('a deliberate error keeps its status, message and application code', async () => {

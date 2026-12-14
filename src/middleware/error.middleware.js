@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const { routeLabel } = require('../lib/request-log');
 
 /*
  * The last stop for every error.
@@ -19,7 +20,7 @@ module.exports = (err, req, res, next) => {
 
   if (!expected) {
     const ref = crypto.randomBytes(4).toString('hex');
-    console.error(`[error ${ref}] ${req.method} ${req.originalUrl}`, err);
+    console.error(`[error ${ref}] ${req.method} ${routeLabel(req)}`, err);
     if (res.headersSent) return next(err);
     return res.status(status >= 500 ? status : 500).json({
       status: 'error',

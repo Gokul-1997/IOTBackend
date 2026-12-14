@@ -85,6 +85,35 @@ describe('one answer, shared', () => {
 });
 
 describe('a change puts the company\'s answers out of date', () => {
+  test('worker changes invalidate energy consumers only, API changes still invalidate both', async () => {
+    const read = (name, companyId = 4) => cache.json(name, companyId, week, 300, counted());
+    const views = ['energy', 'energy:meter', 'energy:figures', 'factory'];
+    const before = await Promise.all(views.map(name => read(name)));
+    const otherTenant = await read('energy', 5);
+    const unrelated = await read('alarms');
+    cache.touchEnergy(4);
+    const after = await Promise.all(views.map(name => read(name)));
+    after.forEach((body, index) => expect(body).not.toBe(before[index]));
+    expect(await read('energy', 5)).toBe(otherTenant);
+    expect(await read('alarms')).toBe(unrelated);
+    cache.touch(4);
+    expect(await read('energy')).not.toBe(after[0]);
+    expect(await read('alarms')).not.toBe(unrelated);
+  });
+
+  test('a pre-commit calculation cannot overwrite the new energy version', async () => {
+    let release;
+    const old = cache.json('energy', 4, week, 300, () => new Promise(resolve => { release = resolve; }));
+    await new Promise(resolve => setImmediate(resolve));
+    cache.touchEnergy(4);
+    const read = () => cache.json('energy', 4, week, 300, counted());
+    const fresh = await read();
+    release({stale: true});
+    await old;
+    expect(await read()).toBe(fresh);
+    expect(n).toBe(1);
+  });
+
   test('after touch() the next request is worked out again; another company keeps its answer', async () => {
     await cache.json('alarms', 4, week, 30, counted());
     await cache.json('alarms', 5, week, 30, counted());

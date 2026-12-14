@@ -1,6 +1,6 @@
 'use strict';
 
-jest.mock('../../src/dashboard/cache',()=>({touch:jest.fn()}));
+jest.mock('../../src/dashboard/cache',()=>({touchEnergy:jest.fn()}));
 const job=require('../../src/cron/energyReconcile.job');
 const {reconcileMachine,shiftFor}=job;
 
@@ -206,4 +206,71 @@ test('automatic replay only claims and refreshes verified companies; explicit re
     if (previous === undefined) delete process.env.ENERGY_V2_ENABLED;
     else process.env.ENERGY_V2_ENABLED = previous;
   }
+});
+
+test('rotates 25 continuously queued devices, with independent bounded retries and one cache update per tick', async () => {
+  const {touchEnergy} = require('../../src/dashboard/cache');
+  touchEnergy.mockClear();
+  let now = Date.parse(start);
+  const clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
+  const rotations = {reconcile: [], refresh: []};
+  const devices = Array.from({length:25}, (_, i) => ({company_id:4, machine_id:i+1}));
+  const refresh = jest.spyOn(require('../../src/lib/energy-refresh'), 'refreshQueued')
+    .mockImplementation(async (_, company, machine) =>
+      machine === 3 && now === Date.parse(start) ? {error: '57014'} : {refreshed:1});
+  const client = {release: jest.fn(), query: async (sql, params) => {
+    if (sql.includes('pg_try_advisory_lock')) return {rows:[{ok:true}]};
+    const selection = sql.match(/^SELECT company_id,machine_id FROM energy_(reconcile|refresh)_queue/);
+    if (selection) {
+      expect(sql).toContain('ORDER BY (company_id,machine_id) <= ($3::int,$4::int)');
+      expect(sql).toContain('<> ALL($5::text[])');
+      const [, limit, company, machine, paused] = params;
+      const after = item => item.company_id > company || (item.company_id === company && item.machine_id > machine);
+      const rows = devices.filter(item => !paused.includes('4:' + item.machine_id))
+        .sort((a,b) => Number(after(b)) - Number(after(a))).slice(0, limit);
+      rotations[selection[1]].push(rows.map(item => item.machine_id));
+      return {rows};
+    }
+    if (sql.includes('RETURNING claimed_from')) return {rows:[{claimed_from:start}]};
+    if (sql.startsWith('SELECT read_at,') && params[1] === 2 && now === Date.parse(start))
+      throw Object.assign(new Error('retry'), {code:'40001'});
+    return {rows:[]};
+  }};
+  try {
+    for (let i=0; i<6; i++, now+=10000) {
+      const result = await job.run({pool:{connect:async()=>client}, onlyReady:true});
+      expect(result.machines).toBe(i === 0 ? 19 : 20);
+      expect(result.errors.map(e=>e.code)).toEqual(i === 0 ? ['40001','57014'] : []);
+    }
+    for (const [stage, failed] of [['reconcile',2],['refresh',3]]) {
+      const batches = rotations[stage];
+      expect(batches.every(batch => batch.length === 20)).toBe(true);
+      expect(new Set(batches.slice(0,2).flat()).size).toBe(25);
+      expect(batches.slice(1,3).flat()).not.toContain(failed);
+      expect(batches.slice(3).flat()).toContain(failed);
+    }
+    expect(rotations.reconcile[1]).toContain(3);
+    expect(rotations.refresh[1]).toContain(2);
+    expect(touchEnergy.mock.calls).toEqual(Array(6).fill([4]));
+    expect(client.release).toHaveBeenCalledTimes(6);
+  } finally {
+    refresh.mockRestore();
+    clock.mockRestore();
+  }
+});
+
+test('published facts invalidate each changed company even if aggregate selection fails', async () => {
+  const {touchEnergy} = require('../../src/dashboard/cache');
+  touchEnergy.mockClear();
+  const client = {release: jest.fn(), query: async sql => {
+    if (sql.includes('pg_try_advisory_lock')) return {rows:[{ok:true}]};
+    if (sql.startsWith('SELECT company_id,machine_id FROM energy_reconcile_queue'))
+      return {rows:[{company_id:4,machine_id:1},{company_id:4,machine_id:2},{company_id:5,machine_id:1}]};
+    if (sql.includes('RETURNING claimed_from')) return {rows:[{claimed_from:start}]};
+    if (sql.startsWith('SELECT company_id,machine_id FROM energy_refresh_queue')) throw new Error('refresh unavailable');
+    return {rows:[]};
+  }};
+  await expect(job.run({pool:{connect:async()=>client}})).rejects.toThrow('refresh unavailable');
+  expect(touchEnergy.mock.calls).toEqual([[4],[5]]);
+  expect(client.release).toHaveBeenCalledTimes(1);
 });

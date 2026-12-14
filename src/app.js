@@ -33,12 +33,9 @@ app.use(helmet({
 }));
 app.use(compression());
 
-// In production: skip all 2xx/3xx requests — only log errors (4xx/5xx).
-// Avoids logging the 30s dashboard API polls from every user, which floods logs.
+// Production logs errors and slow responses without paths or query values.
 if (process.env.NODE_ENV === 'production') {
-  app.use(morgan('short', {
-    skip: (req, res) => res.statusCode < 400
-  }));
+  app.use(morgan(require('./lib/request-log').productionLog));
 } else {
   app.use(morgan('dev'));
 }
@@ -59,7 +56,7 @@ app.use(cors({
 
     return allowedOrigins.includes(origin)
       ? cb(null, true)
-      : cb(new Error('Not allowed by CORS'));
+      : cb(Object.assign(new Error('Not allowed by CORS'), { status: 403 }));
   },
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
   credentials: true,

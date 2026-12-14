@@ -71,10 +71,21 @@ function fingerprint(params = {}) {
 }
 
 const versionKey = companyId => `dash:ver:${companyId}`;
+const energyVersionKey = companyId => `dash:ver:energy:${companyId}`;
 
-async function versionOf(companyId) {
+async function versionOf(companyId, name) {
   if (!ready()) return null;
-  try { return (await within(redis.get(versionKey(companyId)), READ_TIMEOUT_MS)) || '0'; }
+  try {
+    // API writes still invalidate everything. Worker commits only invalidate
+    // consumers of energy, including the nested figures and meter caches.
+    if (name === 'factory' || name === 'energy' || name.startsWith('energy:')) {
+      const [general, energy] = await within(Promise.all([
+        redis.get(versionKey(companyId)), redis.get(energyVersionKey(companyId))
+      ]), READ_TIMEOUT_MS);
+      return `${general || '0'}:${energy || '0'}`;
+    }
+    return (await within(redis.get(versionKey(companyId)), READ_TIMEOUT_MS)) || '0';
+  }
   catch { return null; }
 }
 
@@ -88,6 +99,11 @@ function touch(companyId) {
   redis.incr(versionKey(companyId)).catch(() => {});
 }
 
+function touchEnergy(companyId) {
+  if (!companyId || !ready()) return;
+  redis.incr(energyVersionKey(companyId)).catch(() => {});
+}
+
 /**
  * The JSON text of an answer: shared when another request worked it out in
  * the last `ttl` seconds, or from `compute()` — once, however many ask for
@@ -97,7 +113,7 @@ async function json(name, companyId, params, ttl, compute) {
   // no company, nothing to share it with
   if (companyId === undefined || companyId === null || companyId === '') return JSON.stringify(await compute());
 
-  const version = await versionOf(companyId);
+  const version = await versionOf(companyId, name);
   const key = `dash:${name}:${companyId}:${version ?? 'x'}:${fingerprint({ ...params, authorization_plant: cacheScope() })}`;
 
   if (inflight.has(key)) return inflight.get(key);
@@ -111,7 +127,7 @@ async function json(name, companyId, params, ttl, compute) {
     const started = Date.now();
     const text = JSON.stringify(await compute());
     const took = Date.now() - started;
-    if (took >= SLOW_MS) console.warn(`[dashboard] ${name} took ${(took / 1000).toFixed(1)} s to work out (company ${companyId}, ${JSON.stringify(params)})`);
+    if (took >= SLOW_MS) console.warn(`[dashboard] ${name} took ${(took / 1000).toFixed(1)} s to work out (company ${companyId})`);
     if (version !== null && typeof text === 'string' && Buffer.byteLength(text) <= MAX_BYTES) {
       redis.set(key, text, 'EX', ttl).catch(() => {});
     }
@@ -146,4 +162,4 @@ function invalidateOnWrite(req, res, next) {
   next();
 }
 
-module.exports = { json, remember, touch, ttlFor, fingerprint, plantToday, invalidateOnWrite, LIVE_TTL, PAST_TTL };
+module.exports = { json, remember, touch, touchEnergy, ttlFor, fingerprint, plantToday, invalidateOnWrite, LIVE_TTL, PAST_TTL };

@@ -147,6 +147,31 @@ async function reconcileMachine(client,{companyId,machineId,from,maxPoints=MAX_P
   }
 }
 
+// A packet updates updated_at even when the machine has been waiting for a
+// long time. Rotate by the immutable key instead, wrapping within the LIMIT.
+// These are scheduling hints local to the worker. On restart, PostgreSQL
+// still owns every pending range and claim, including failed ones.
+function rotation() {
+  let cursor = [0, 0];
+  const retryAt = new Map();
+  return {
+    page() {
+      const now = Date.now();
+      for (const [key, until] of retryAt) if (until <= now) retryAt.delete(key);
+      return {
+        sql: `AND (company_id::text || ':' || machine_id::text) <> ALL($5::text[])
+              ORDER BY (company_id,machine_id) <= ($3::int,$4::int),company_id,machine_id LIMIT $2`,
+        params: [...cursor, [...retryAt.keys()]]
+      };
+    },
+    visit(item) { cursor = [item.company_id, item.machine_id]; },
+    failed(item) { retryAt.set(`${item.company_id}:${item.machine_id}`, Date.now() + 30000); }
+  };
+}
+const replayRotation = rotation();
+const refreshRotation = rotation();
+const manualPage = { sql: 'ORDER BY updated_at,company_id,machine_id LIMIT $2', params: [] };
+
 async function run({pool=null,maxMachines=20,maxPoints=MAX_POINTS,companyId=null,touchCache=true,refreshAggregates=true,onlyReady=false,before=null}={}) {
   pool=pool||require('../db');
   if (!Number.isInteger(maxMachines) || maxMachines<1 || maxMachines>1000) throw new RangeError('maxMachines must be between 1 and 1000');
@@ -157,26 +182,52 @@ async function run({pool=null,maxMachines=20,maxPoints=MAX_POINTS,companyId=null
     const {rows:[lock]}=await client.query("SELECT pg_try_advisory_lock(hashtext('cron:energy-reconcile')) AS ok");
     if(!lock.ok)return summary;
     try {
+      // A historical drain must keep its explicit scope and never skip a
+      // machine because of an automatic worker's cooldown.
+      const automatic = onlyReady && companyId === null && before === null;
+      const page = automatic ? replayRotation.page() : manualPage;
       const {rows:queue}=await client.query(`SELECT company_id,machine_id FROM energy_reconcile_queue
-        WHERE ($1::int IS NULL OR company_id=$1) AND COALESCE(claimed_from,from_at)<=NOW()
+        WHERE ($1::int IS NULL OR company_id=$1) AND LEAST(claimed_from,from_at)<=NOW()
         ${before===null?'':'AND LEAST(claimed_from,from_at)<$3::timestamptz'}
         ${onlyReady ? 'AND EXISTS(SELECT 1 FROM energy_pipeline_state s WHERE s.company_id=energy_reconcile_queue.company_id AND s.ready)' : ''}
-        ORDER BY updated_at,company_id,machine_id LIMIT $2`,before===null?[companyId,maxMachines]:[companyId,maxMachines,before]);
+        ${page.sql}`,before===null?[companyId,maxMachines,...page.params]:[companyId,maxMachines,before]);
+      const changed = new Set();
       for(const item of queue) {
+        if (automatic) replayRotation.visit(item);
         try {
           const from=await claim(client,item.company_id,item.machine_id);
           if(!from)continue;
           const result=await reconcileMachine(client,{companyId:item.company_id,machineId:item.machine_id,from,maxPoints});
           summary.machines++;summary.points+=result.points;summary.facts+=result.facts;
-          if(touchCache)require('../dashboard/cache').touch(item.company_id);
-        }catch(error){summary.errors.push({company_id:item.company_id,machine_id:item.machine_id,code:error.code||error.name});}
+          changed.add(item.company_id);
+        }catch(error){
+          if (automatic) replayRotation.failed(item);
+          summary.errors.push({company_id:item.company_id,machine_id:item.machine_id,code:error.code||error.name});
+        }
       }
+      // Readers already bypass dirty buckets. Publish committed facts before
+      // potentially slow aggregate refreshes, even if the refresh query fails.
+      if (touchCache) for (const id of changed) require('../dashboard/cache').touchEnergy(id);
+      const refreshPage = automatic ? refreshRotation.page() : manualPage;
       const {rows:refresh}=refreshAggregates?await client.query(`SELECT company_id,machine_id FROM energy_refresh_queue
-        WHERE ($1::int IS NULL OR company_id=$1) ${onlyReady ? 'AND EXISTS(SELECT 1 FROM energy_pipeline_state s WHERE s.company_id=energy_refresh_queue.company_id AND s.ready)' : ''} ORDER BY updated_at LIMIT $2`,[companyId,maxMachines])
+        WHERE ($1::int IS NULL OR company_id=$1) ${onlyReady ? 'AND EXISTS(SELECT 1 FROM energy_pipeline_state s WHERE s.company_id=energy_refresh_queue.company_id AND s.ready)' : ''}
+        ${refreshPage.sql}`,[companyId,maxMachines,...refreshPage.params])
         :{rows:[]};
       for(const item of refresh) {
-        const result=await require('../lib/energy-refresh').refreshQueued(client,item.company_id,item.machine_id);
-        if(result.error)summary.errors.push({...item,code:result.error,stage:'aggregate_refresh'});
+        if (automatic) refreshRotation.visit(item);
+        try {
+          const result=await require('../lib/energy-refresh').refreshQueued(client,item.company_id,item.machine_id);
+          if (result.error) {
+            if (automatic) refreshRotation.failed(item);
+            summary.errors.push({...item,code:result.error,stage:'aggregate_refresh'});
+          } else if (touchCache && result.refreshed && !changed.has(item.company_id)) {
+            require('../dashboard/cache').touchEnergy(item.company_id);
+            changed.add(item.company_id);
+          }
+        } catch (error) {
+          if (automatic) refreshRotation.failed(item);
+          summary.errors.push({...item,code:error.code||error.name,stage:'aggregate_refresh'});
+        }
       }
     } finally {await client.query("SELECT pg_advisory_unlock(hashtext('cron:energy-reconcile'))").catch(()=>{});}
   } finally {client.release();}
