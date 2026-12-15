@@ -408,6 +408,8 @@ describe('measured energy, honest coverage and tariff estimates', () => {
     expect(d.trend[0].cost).toBeNull();
     expect(d.by_month[0].cost).toBeNull();
     expect(d.coverage).toMatchObject({ cost_complete: false, priced: 1, tariff_configured: true });
+    expect(d.kpis.measured_cost).toBeNull();
+    expect(d.coverage.missing_tariffs).toBe(1);
   });
 
   test('different currencies are never added or displayed as the company currency', async () => {
@@ -417,6 +419,7 @@ describe('measured energy, honest coverage and tariff estimates', () => {
     const d = await svc.getEnergy({ company_id, from: day, to: day });
     expect(d.kpis.total_cost).toBeNull();
     expect(d.coverage).toMatchObject({ currency_consistent: false, cost_complete: false });
+    expect(d.kpis.measured_cost).toBeNull();
     expect(d.machines.data.find(m => m.machine_id === 2)).toMatchObject({ cost: null, currency: 'USD' });
     expect(d.trend[0].cost).toBeNull();
   });
@@ -434,6 +437,8 @@ describe('measured energy, honest coverage and tariff estimates', () => {
     const d = await svc.getEnergy({ company_id });
     expect(d.kpis.total_kwh).toBe(5);
     expect(d.kpis.total_produced).toBe(1000);
+    expect(d.kpis.measured_cost).toBe(10);
+    expect(d.kpis.matched).toEqual({ kwh: 5, produced: 100, kwh_per_part: 0.05 });
     expect(d.kpis.kwh_per_part).toBeNull();
     expect(d.kpis.total_cost).toBeNull();
     expect(d.coverage.energy_complete).toBe(false);
@@ -447,6 +452,7 @@ describe('measured energy, honest coverage and tariff estimates', () => {
     expect(d.kpis.total_cost).toBeNull();
     expect(d.kpis.kwh_per_part).toBeNull();
     expect(d.machines.data[0]).toMatchObject({ cost: null, kwh_per_part: null, rejected_intervals: 1, energy_complete: false });
+    expect(d.kpis).toMatchObject({ measured_cost: 16, matched: null });
     expect(d.coverage).toMatchObject({ energy_complete: false, cost_complete: false, rejected_intervals: 1 });
     expect(d.trend[0]).toMatchObject({ kwh: 8, cost: null, cost_complete: false });
   });

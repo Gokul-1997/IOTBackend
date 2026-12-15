@@ -101,9 +101,45 @@ test('Energy dashboard, daily/monthly charts and shifts use canonical figures, r
 test('an empty canonical range stays unknown and never reads legacy meter history', async () => {
   const result = await energy.getEnergy({ company_id: 4, from: day, to: day });
   expect(result.kpis.total_kwh).toBeNull();
+  expect(result.kpis).toMatchObject({ measured_cost: null, matched: null });
   expect(result.coverage.energy_complete).toBe(false);
   expect(calls.some(call => /energy_observations/.test(call.text))).toBe(false);
 });
+
+test('a partial selection prices measured Units and matches only the same hours of output, independently of paging', async () => {
+  energyStore.figures.mockResolvedValue({
+    machines: [
+      { machine_id: 15, kwh: 10.25, produced: 1900, matched_kwh: 6, matched_produced: '10', energy_complete: false },
+      { machine_id: 16, kwh: 5.2, produced: 25, matched_kwh: 2, matched_produced: '0', energy_complete: false },
+      { machine_id: 17, kwh: null, produced: 146, matched_kwh: null, matched_produced: null }
+    ], trend: [], machineDays: [], months: []
+  });
+  answers.push([/FROM energy_settings es/, [
+    { machine_id: null, cost_per_kwh: '10.95', currency: 'INR' },
+    { machine_id: 16, cost_per_kwh: '7', currency: 'INR' }
+  ]]);
+  const d = await energy.getEnergy({ company_id: 4, from: day, to: day, limit: 1 });
+  expect(d.coverage).toMatchObject({ reporting: 2, machines: 3, energy_complete: false, cost_complete: false });
+  expect(d.kpis).toMatchObject({ total_produced: 2071, total_kwh: 15.45, total_cost: null, kwh_per_part: null,
+    measured_cost: 148.64, matched: { kwh: 8, produced: 10, kwh_per_part: 0.8 } });
+  expect(d.machines.data).toHaveLength(1);
+  expect(d.machines.data[0]).toMatchObject({ cost: null, measured_cost: 112.24, kwh_per_part: null,
+    matched: { kwh: 6, produced: 10, kwh_per_part: 0.6 } });
+});
+
+test.each([[0, 5, 0], [4, 0, null], [null, null, null]])(
+  'partial energy preserves a real zero and needs matching output (%s Units and %s parts)', async (units, parts, ratio) => {
+    energyStore.figures.mockResolvedValue({
+      machines: [{ machine_id: 25, kwh: units ?? 5, produced: 100, energy_complete: false,
+        matched_kwh: units, matched_produced: parts }], trend: [], machineDays: [], months: []
+    });
+    answers.push([/FROM energy_settings es/, [{ machine_id: null, cost_per_kwh: 0, currency: 'INR' }]]);
+    const d = await energy.getEnergy({ company_id: 4, part: 'kpis' });
+    expect(d.kpis.measured_cost).toBe(0);
+    expect(d.kpis.matched?.kwh_per_part ?? null).toBe(ratio);
+    expect(d.kpis.kwh_per_part).toBeNull();
+  }
+);
 
 test('canonical shift charts receive the exact energy snapshot used by cached KPI figures', async()=>{
   const snapshot=[{machine_id:25,shift_id:6,kwh:3}];

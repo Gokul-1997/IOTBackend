@@ -62,7 +62,7 @@ async function sendShared(res, name, req, compute, { live = false } = {}) {
 async function keyParams(name, req) {
   if (name !== 'energy' && name !== 'factory') return req.query;
   const energy_pipeline = await energyStore.enabled(req.user.company_id) ? 'v2' : 'legacy';
-  return name === 'energy' ? { ...req.query, energy_pipeline, energy_quality: 1 } : { ...req.query, energy_pipeline };
+  return name === 'energy' ? { ...req.query, energy_pipeline, energy_quality: 1, matched_hours: 1 } : { ...req.query, energy_pipeline };
 }
 
 /* =====================================================

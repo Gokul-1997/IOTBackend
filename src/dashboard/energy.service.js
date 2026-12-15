@@ -47,7 +47,8 @@ const { cleanElectrical, validSql, VERSION: QUALITY_VERSION } = require('../lib/
 const HEAD = {
   sort: {
     machine: r => r.machine_serial_no, model: r => r.model, energy: r => r.kwh, run: r => r.run_seconds, produced: r => r.produced,
-    kwh_per_part: r => r.kwh_per_part, cost: r => r.cost, peak: r => r.peak_kw, status: r => (r.is_overloaded ? 1 : 0)
+    kwh_per_part: r => r.kwh_per_part ?? r.matched?.kwh_per_part ?? null,
+    cost: r => r.cost ?? r.measured_cost, peak: r => r.peak_kw, status: r => (r.is_overloaded ? 1 : 0)
   },
   filter: { model: r => r.model, status: r => (r.is_overloaded ? 'overload' : 'normal') },
   search: { machine: r => r.machine_serial_no }
@@ -386,6 +387,15 @@ function round(v, dp = 2) {
   return v === null || v === undefined || !Number.isFinite(Number(v)) ? null : Number(Number(v).toFixed(dp));
 }
 
+// Keep the full-selection fields strict for reports and existing clients.
+// The fallback has its own numerator and denominator, including idle energy
+// in metered hours with recorded zero production.
+function matchedEfficiency(kwh, produced) {
+  if (kwh == null || !Number.isFinite(Number(kwh)) || Number(kwh) < 0 ||
+      !Number.isSafeInteger(produced) || produced <= 0) return null;
+  return { kwh: round(kwh), produced, kwh_per_part: round(Number(kwh) / produced, 4) };
+}
+
 /*
  * The whole screen, or the parts asked for (`part`, see parts.js): kpis =
  * the tiles; charts = the trend, shift, top-five and cost charts; table =
@@ -413,7 +423,7 @@ async function getEnergy(q = {}, { exportAll = false } = {}) {
   const source = canonicalEnergy ? energyStore : { figures, byShift };
   const opts={ companyId, machineId, search, start, end };
   const figureRequest=cache.remember('energy:figures', companyId,
-    { machineId, search, start, end, pipeline: canonicalEnergy ? 'v2' : 'legacy', quality: QUALITY_VERSION }, cache.ttlFor(q),
+    { machineId, search, start, end, pipeline: canonicalEnergy ? 'v2' : 'legacy', quality: QUALITY_VERSION, matchedHours: 1 }, cache.ttlFor(q),
     () => source.figures(opts));
   const [figs, shifts, settings] = await Promise.all([
     figureRequest,
@@ -437,6 +447,8 @@ async function getEnergy(q = {}, { exportAll = false } = {}) {
     const produced = Number(r.produced);
     const machineComplete = r.energy_complete !== false && kwh != null && !Number(r.rejected_intervals || 0)
       && (!figs.trend.length || Number(r.days) === figs.trend.length);
+    const measuredCost = kwh != null && rate != null && cfg?.currency === settings.currency
+      ? round(Number(r.kwh) * rate) : null;
 
     return {
       machine_id: r.machine_id,
@@ -452,7 +464,10 @@ async function getEnergy(q = {}, { exportAll = false } = {}) {
       run_seconds: Number(r.run_seconds),
       produced,
       kwh_per_part: (machineComplete && produced > 0) ? round(kwh / produced, 4) : null,
-      cost: (machineComplete && rate != null && cfg?.currency === settings.currency) ? round(kwh * rate) : null,
+      cost: machineComplete ? measuredCost : null,
+      measured_cost: measuredCost,
+      matched: !machineComplete && kwh != null && canonicalEnergy
+        ? matchedEfficiency(r.matched_kwh, Number(r.matched_produced)) : null,
       peak_kw: round(peak),
       avg_voltage: round(cleanElectrical('voltage', r.avg_voltage), 1),
       avg_current: round(cleanElectrical('current', r.avg_current), 1),
@@ -488,6 +503,21 @@ async function getEnergy(q = {}, { exportAll = false } = {}) {
   const costComplete = energyComplete && currencyConsistent && priced === reporting.length;
   const totalRun  = machines.reduce((n, m) => n + m.run_seconds, 0);
   const totalProduced = machines.reduce((n, m) => n + m.produced, 0);
+  const measuredCost = reporting.length && reporting.every(m => m.measured_cost != null)
+    ? round(totalCost) : null;
+  let matchedKwh = 0, matchedProduced = 0;
+  if (!energyComplete && want.kpis) {
+    for (const m of reporting) {
+      const r = rawByMachine.get(m.machine_id);
+      // The legacy reader only has whole-machine production for the range.
+      // Never divide a partial meter subtotal by the entire fleet's output.
+      const units = canonicalEnergy ? r.matched_kwh : m.energy_complete ? r.kwh : null;
+      const parts = canonicalEnergy ? r.matched_produced : r.produced;
+      if (units == null || parts == null) continue;
+      matchedKwh += Number(units);
+      matchedProduced += Number(parts);
+    }
+  }
 
   // The company default alone cannot price a trend: machine overrides may
   // differ, or a machine may have no tariff. Price each measured interval's
@@ -566,6 +596,8 @@ async function getEnergy(q = {}, { exportAll = false } = {}) {
         total_produced: totalProduced,
         kwh_per_part: (energyComplete && totalProduced > 0) ? round(totalKwh / totalProduced, 4) : null,
         total_cost: costComplete ? round(totalCost) : null,
+        measured_cost: measuredCost,
+        matched: matchedEfficiency(matchedKwh, matchedProduced),
         avg_voltage: weighted('avg_voltage', 'voltage_readings'),
         avg_current: weighted('avg_current', 'current_readings'),
         kwh_vs_yesterday_pct: vsYesterday,
@@ -581,6 +613,7 @@ async function getEnergy(q = {}, { exportAll = false } = {}) {
         machines: machines.length,
         reporting: reporting.length,
         tariff_configured: machines.some(m => round(settings.forMachine(m.machine_id)?.cost_per_kwh, 8) != null),
+        missing_tariffs: reporting.filter(m => round(settings.forMachine(m.machine_id)?.cost_per_kwh, 8) == null).length,
         rejected_intervals: rejectedIntervals,
         energy_complete: energyComplete,
         cost_complete: costComplete,

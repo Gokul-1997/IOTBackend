@@ -133,6 +133,26 @@ test('a queue item makes dashboard results incomplete even when no ledger row ca
     .toMatchObject({ kwh: 0, energy_complete: false });
 });
 
+test('the partial efficiency calculation reuses the scoped figures query and matches completed machine hours once', async () => {
+  await scope.run({ company_id: 4, plant_id: 2, roles: ['USER'] }, () =>
+    store.figures({ companyId: 4, machineId: 25, start: ist('00:00:00'), end: ist('23:59:59.999') }));
+  expect(db.query).toHaveBeenCalledTimes(2);
+  const [sql, params] = db.query.mock.calls.find(([s]) => s.includes('energy:v2:machine-figures'));
+  expect(params[0]).toBe(4);
+  expect(params[3]).toBe(25);
+  expect(sql).toContain('authorized_machine.plant_id = 2');
+  expect(sql).toContain('energy_counter_hourly r JOIN selected');
+  expect(sql).toContain("r.company_id=$1 AND r.register='kwh_total'");
+  expect(sql).toContain('GROUP BY r.machine_id,r.bucket');
+  expect(sql).toContain('GROUP BY p.machine_id,p.hour_start');
+  expect(sql).toContain('LEFT JOIN metered e USING(machine_id,hour_start)');
+  expect(sql).toContain('SUM(r.rejected_intervals)=0 AND SUM(r.unallocated_intervals)=0');
+  expect(sql).toContain('SUM(r.measured_seconds)>=3540');
+  expect(sql).toContain('LEAST(q.from_at,q.claimed_from)');
+  expect(sql).toContain("r.bucket < (date_trunc('hour',$3::timestamptz AT TIME ZONE 'Asia/Kolkata')");
+  expect(sql).not.toMatch(/telemetry_raw|energy_observations/);
+});
+
 test('shift names are available for energy-only machines without CNC production rows', async () => {
   answers.push([/energy:v2:counters/, [fact({ kwh: 3 })]], [/energy:v2:shift-production/, [{ shift_id: 6, shift_name: 'Night' }]]);
   const result = await store.byShift({ companyId: 4, start: ist('00:00:00'), end: ist('23:59:59.999') });

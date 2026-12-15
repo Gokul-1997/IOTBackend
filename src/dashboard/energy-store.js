@@ -261,15 +261,37 @@ async function machineFigures(opts, bounds) {
        UNION ALL ${edge} AND (r.read_at < '${iso(lower)}'::timestamptz OR r.read_at >= '${iso(upper)}'::timestamptz)
        UNION ALL ${dirtyEdges}`
     : edge;
+  // Partial fleet efficiency can only pair output with energy for the same
+  // machine and hour. Collapse shifts on both sides before joining. Skip
+  // open, invalidated and unreconciled hours instead of extrapolating gaps.
   const { rows } = await db.query(`/* energy:v2:machine-figures */ WITH selected AS (${selected}),
-    run AS (SELECT p.machine_id,SUM(p.run_seconds)::bigint AS run_seconds,SUM(p.produced_qty)::bigint AS produced
+    metered AS (
+      SELECT r.machine_id,r.bucket AS hour_start,SUM(r.kwh) AS kwh
+      FROM energy_counter_hourly r JOIN selected m ON m.machine_id=r.machine_id
+      WHERE r.company_id=$1 AND r.register='kwh_total'
+        AND r.bucket >= $2::timestamptz AND r.bucket < ${bucketSQL('hour', '$3::timestamptz')}
+        AND NOT EXISTS (SELECT 1 FROM energy_refresh_queue d WHERE d.company_id=r.company_id
+          AND d.machine_id=r.machine_id AND d.from_at < r.bucket + INTERVAL '1 hour' AND d.through_at >= r.bucket)
+        AND NOT EXISTS (SELECT 1 FROM energy_reconcile_queue q WHERE q.company_id=r.company_id
+          AND q.machine_id=r.machine_id AND LEAST(q.from_at,q.claimed_from) < r.bucket + INTERVAL '1 hour')
+      GROUP BY r.machine_id,r.bucket
+      HAVING SUM(r.accepted_intervals)>0 AND SUM(r.rejected_intervals)=0 AND SUM(r.unallocated_intervals)=0
+        AND SUM(r.measured_seconds)>=3540
+    ),
+    production AS (SELECT p.machine_id,p.hour_start,SUM(p.run_seconds) AS run_seconds,SUM(p.produced_qty) AS produced
       FROM production_hourly p JOIN selected m ON m.machine_id=p.machine_id
-      WHERE p.company_id=$1 AND p.hour_start >= $2::timestamptz AND p.hour_start < $3::timestamptz GROUP BY p.machine_id),
+      WHERE p.company_id=$1 AND p.hour_start >= $2::timestamptz AND p.hour_start < $3::timestamptz
+      GROUP BY p.machine_id,p.hour_start),
+    run AS (SELECT p.machine_id,SUM(p.run_seconds)::bigint AS run_seconds,SUM(p.produced)::bigint AS produced,
+      SUM(e.kwh) FILTER (WHERE p.produced IS NOT NULL) AS matched_kwh,
+      SUM(p.produced) FILTER (WHERE e.kwh IS NOT NULL)::bigint AS matched_produced
+      FROM production p LEFT JOIN metered e USING(machine_id,hour_start) GROUP BY p.machine_id),
     electrical AS (${electrical}), supply AS (SELECT machine_id,MAX(peak_kw) AS peak_kw,
       SUM(vl_sum)/NULLIF(SUM(vl_count),0) AS avg_voltage,
       SUM(vl_count) AS voltage_readings,
       SUM(i_sum)/NULLIF(SUM(i_count),0) AS avg_current,SUM(i_count) AS current_readings FROM electrical GROUP BY machine_id)
     SELECT m.*,COALESCE(run.run_seconds,0) AS run_seconds,COALESCE(run.produced,0) AS produced,
+      run.matched_kwh,run.matched_produced,
       supply.peak_kw,supply.avg_voltage,supply.voltage_readings,supply.avg_current,supply.current_readings,
       EXISTS(SELECT 1 FROM energy_reconcile_queue q WHERE q.company_id=$1 AND q.machine_id=m.machine_id) AS pending
     FROM selected m LEFT JOIN run USING(machine_id) LEFT JOIN supply USING(machine_id)
