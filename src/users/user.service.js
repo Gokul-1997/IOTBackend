@@ -1,5 +1,6 @@
 const db = require('../db');
 const pwd = require('../utils/password');
+const { assertPasswordPolicy } = require('../lib/password-policy');
 const { invalidateUsers } = require('../lib/auth-revision');
 
 exports.create = async (data, reqUser) => {
@@ -11,6 +12,8 @@ exports.create = async (data, reqUser) => {
   if (!data.username || !data.email || !data.password) {
     throw { status: 400, message: 'Username, email, and password are required' };
   }
+  // 8+ characters with an uppercase, a lowercase, a number and a special character
+  assertPasswordPolicy(data.password);
   /* A role is required. With none, this used to hand out OPERATOR — one of
      the retired system roles — so a user created without a choice got a role
      nobody manages. Checked before anything is written. */
@@ -198,6 +201,10 @@ exports.update = async (userId, reqUser, data) => {
       };
     }
   }
+  // a new password, when one is given, holds to the same rules as on create
+  if (data?.password !== undefined && data?.password !== null && data?.password !== '') {
+    assertPasswordPolicy(data.password);
+  }
 
   const client = await db.connect();
   let user;
@@ -212,7 +219,9 @@ exports.update = async (userId, reqUser, data) => {
 
     if (data.username !== undefined) { updates.push(`username = $${paramIndex++}`); params.push(data.username); }
     if (data.email !== undefined) { updates.push(`email = $${paramIndex++}`); params.push(data.email); }
-    if (data.password !== undefined) {
+    /* An empty password means "keep the current one", as the form says; it
+       used to be hashed and saved, leaving an account no one could sign in to. */
+    if (data.password !== undefined && data.password !== null && data.password !== '') {
       const hash = await pwd.hash(data.password);
       updates.push(`password_hash = $${paramIndex++}`); params.push(hash);
     }

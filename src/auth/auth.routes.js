@@ -21,7 +21,8 @@ router.get('/me',    auth, ctrl.getMyProfile);
 router.patch('/me',  auth, ctrl.updateMyProfile);
 router.post('/change-password', auth, validate({
   current_password: { required: true, label: 'Current password' },
-  new_password:      { required: true, minLength: 8, label: 'New password' }
+  // the rules themselves (8+, upper, lower, number, special) are in lib/password-policy
+  new_password:      { required: true, type: 'string', label: 'New password' }
 }), ctrl.changeMyPassword);
 
 /* ============================
@@ -33,7 +34,7 @@ router.post('/forgot-password', validate({
 
 router.post('/reset-password', validate({
   token:    { required: true, label: 'Token' },
-  password: { required: true, minLength: 8, label: 'Password' }
+  password: { required: true, type: 'string', label: 'Password' }
 }), ctrl.resetPassword);
 
 module.exports = router;

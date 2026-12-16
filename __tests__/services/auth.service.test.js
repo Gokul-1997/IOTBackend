@@ -179,31 +179,41 @@ describe('changeMyPassword', () => {
   beforeEach(() => { bcrypt.compare.mockReset(); });
 
   test('requires both the current and the new password', async () => {
-    await expect(auth.changeMyPassword(12, '', 'newpassword1')).rejects.toMatchObject({ status: 400 });
+    await expect(auth.changeMyPassword(12, '', 'NewPass#2026')).rejects.toMatchObject({ status: 400 });
     await expect(auth.changeMyPassword(12, 'oldpass', '')).rejects.toMatchObject({ status: 400 });
     expect(mockDb.calls()).toHaveLength(0);
   });
 
   test('rejects a new password shorter than 8 characters', async () => {
-    await expect(auth.changeMyPassword(12, 'oldpass1', 'short')).rejects.toMatchObject({ status: 400 });
+    await expect(auth.changeMyPassword(12, 'oldpass1', 'Ab#1')).rejects
+      .toMatchObject({ status: 400, message: 'New password needs at least 8 characters' });
+    expect(mockDb.calls()).toHaveLength(0);
+  });
+
+  test('rejects a new password missing an uppercase, a lowercase, a number or a special character (16 Dec 2026)', async () => {
+    await expect(auth.changeMyPassword(12, 'oldpass1', 'newpassword1')).rejects.toMatchObject({
+      status: 400, message: 'New password needs an uppercase letter (A-Z) and a special character (such as ! @ # $ %)'
+    });
+    // nothing is read or written for a password the rules refuse
+    expect(mockDb.calls()).toHaveLength(0);
   });
 
   test('a wrong current password is rejected before anything is written', async () => {
     mockDb.queueResponse({ rows: [{ password_hash: 'hash:oldpass1' }] });
     bcrypt.compare.mockResolvedValueOnce(false);
     // 400: the form is wrong, the session is not — a 401 makes the web app refresh and resend
-    await expect(auth.changeMyPassword(12, 'wrongpass', 'newpassword1'))
+    await expect(auth.changeMyPassword(12, 'wrongpass', 'NewPass#2026'))
       .rejects.toMatchObject({ status: 400, message: 'Current password is incorrect' });
     // only the SELECT ran — no UPDATE for a rejected attempt
     expect(mockDb.calls()).toHaveLength(1);
   });
 
   test('the new password must differ from the current one', async () => {
-    mockDb.queueResponse({ rows: [{ password_hash: 'hash:samepass1' }] });
+    mockDb.queueResponse({ rows: [{ password_hash: 'hash:SamePass#1' }] });
     bcrypt.compare
       .mockResolvedValueOnce(true)   // matches current
       .mockResolvedValueOnce(true);  // new === current
-    await expect(auth.changeMyPassword(12, 'samepass1', 'samepass1'))
+    await expect(auth.changeMyPassword(12, 'SamePass#1', 'SamePass#1'))
       .rejects.toMatchObject({ status: 400 });
   });
 
@@ -212,16 +222,16 @@ describe('changeMyPassword', () => {
     bcrypt.compare
       .mockResolvedValueOnce(true)   // current password matches
       .mockResolvedValueOnce(false); // new password is not the same as old
-    await auth.changeMyPassword(12, 'oldpass1', 'brandnewpass1');
+    await auth.changeMyPassword(12, 'oldpass1', 'BrandNew#Pass1');
     const { text: sql, params } = mockDb.calls()[1];
     expect(sql).toMatch(/UPDATE users SET password_hash/);
-    expect(params[0]).toBe('hash:brandnewpass1');
+    expect(params[0]).toBe('hash:BrandNew#Pass1');
     expect(params[1]).toBe(12);
   });
 
   test('a user that no longer exists is reported, not a null-pointer crash', async () => {
     mockDb.queueResponse({ rows: [] });
-    await expect(auth.changeMyPassword(999, 'anything1', 'newpassword1'))
+    await expect(auth.changeMyPassword(999, 'anything1', 'NewPass#2026'))
       .rejects.toMatchObject({ status: 404 });
   });
 });

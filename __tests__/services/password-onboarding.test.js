@@ -74,7 +74,7 @@ test('unknown/inactive accounts receive no email and no reset token', async () =
 
 test('using a link atomically claims it, invalidates all other links and revokes sessions', async () => {
   mockDb.queueResponse({}, { rows: [{ user_id: 77 }], rowCount: 1 }, { rows: [{ user_id: 77 }], rowCount: 1 });
-  await auth.resetPassword('test-single-use-token', 'new-password-123');
+  await auth.resetPassword('test-single-use-token', 'New-Password-123');
   const calls = mockDb.allCalls();
   expect(calls.findIndex(c => /pg_advisory_xact_lock/.test(c.text)))
     .toBeLessThan(calls.findIndex(c => /RETURNING user_id/.test(c.text)));
@@ -87,7 +87,7 @@ test('using a link atomically claims it, invalidates all other links and revokes
 
 test.each(['expired', 'already used'])('%s links cannot change a password', async () => {
   mockDb.queueResponse({}, { rows: [{ user_id: 77 }], rowCount: 1 }, { rows: [], rowCount: 0 });
-  await expect(auth.resetPassword('invalid-link', 'new-password-123')).rejects.toMatchObject({ status: 400 });
+  await expect(auth.resetPassword('invalid-link', 'New-Password-123')).rejects.toMatchObject({ status: 400 });
   expect(mockDb.calls().some(c => /UPDATE users SET password_hash/.test(c.text))).toBe(false);
   expect(mockDb.calls().at(-1).text).toBe('ROLLBACK');
 });

@@ -20,7 +20,8 @@ router.get('/:id', auth, role(['SNT_SUPER', 'COMPANY_ADMIN', 'ADMIN']), ctrl.get
 router.post('/', auth, audited('user'), role(['SNT_SUPER', 'COMPANY_ADMIN', 'ADMIN']), checkQuota('users'), validate({
   username: { required: true, minLength: 3, maxLength: 50, label: 'Username' },
   email: { required: true, label: 'Email' },
-  password: { required: true, minLength: 8, label: 'Password' },
+  // 8+ characters, upper, lower, number, special: checked by lib/password-policy in the service
+  password: { required: true, type: 'string', label: 'Password' },
   role_ids: { label: 'Role IDs' }
 }), ctrl.create);
 
@@ -28,7 +29,7 @@ router.post('/', auth, audited('user'), role(['SNT_SUPER', 'COMPANY_ADMIN', 'ADM
 router.put('/:id', auth, audited('user'), role(['SNT_SUPER', 'COMPANY_ADMIN', 'ADMIN']), validate({
   username: { minLength: 3, maxLength: 50, label: 'Username' },
   email: { label: 'Email' },
-  password: { minLength: 8, label: 'Password' },
+  password: { type: 'string', label: 'Password' },
   is_active: { label: 'Active Status' }
 }, { partial: true }), ctrl.update);
 

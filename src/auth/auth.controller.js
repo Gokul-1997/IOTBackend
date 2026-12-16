@@ -76,7 +76,8 @@ exports.resetPassword = async (req, res) => {
   try {
     const { token, password } = req.body;
 
-    if (!token || !password || password.length < 8) {
+    // the password's own rules are checked by the service, with a message that names what is missing
+    if (!token || !password) {
       return res.status(400).json({
         success: false,
         message: 'Invalid token or password'

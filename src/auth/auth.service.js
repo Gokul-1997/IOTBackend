@@ -7,6 +7,7 @@ const { sendBulkEmails } = require('../utils/nodemailer');
 const { generateResetPasswordEmail } = require('../utils/nodemailer/emailTemplates/generateResetPasswordTemplate');
 
 const { createPasswordLink, savePasswordLink, lockPasswordLinks } = require('../lib/password-links');
+const { assertPasswordPolicy } = require('../lib/password-policy');
 
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCK_TIME_MINUTES = 15;
@@ -368,6 +369,8 @@ exports.sendResetLink = async (email) => {
 };
 
 exports.resetPassword = async (token, password) => {
+  // the reset and the first-time setup link hold to the same rules as every other password
+  assertPasswordPolicy(password);
   // Hash the incoming raw token before DB lookup
   const hashedToken = hashToken(token);
 
@@ -468,9 +471,7 @@ exports.changeMyPassword = async (userId, currentPassword, newPassword) => {
   if (!currentPassword || !newPassword) {
     throw { status: 400, message: 'Current and new password are required' };
   }
-  if (newPassword.length < 8) {
-    throw { status: 400, message: 'New password must be at least 8 characters' };
-  }
+  assertPasswordPolicy(newPassword, 'New password');
 
   const { rows } = await db.query('SELECT password_hash FROM users WHERE id = $1', [userId]);
   if (!rows.length) throw { status: 404, message: 'User not found' };

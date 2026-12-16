@@ -478,7 +478,7 @@ describe('POST /api/auth/reset-password', () => {
   test('TC-AR-50 400 when token missing', async () => {
     const res = await request(makeApp())
       .post('/api/auth/reset-password')
-      .send({ password: 'newpassword1' });
+      .send({ password: 'NewPass#2026' });
     expect(res.status).toBe(400);
   });
 
@@ -489,12 +489,23 @@ describe('POST /api/auth/reset-password', () => {
     expect(res.status).toBe(400);
   });
 
-  test('TC-AR-52 400 when password shorter than 8 chars (validate middleware)', async () => {
+  test('TC-AR-52 400 when password shorter than 8 chars, saying what it needs', async () => {
     const res = await request(makeApp())
       .post('/api/auth/reset-password')
       .send({ token: 'abc123', password: 'short' });
     expect(res.status).toBe(400);
-    expect(res.body.errors[0]).toMatch(/at least 8/i);
+    expect(res.body.message).toBe('Password needs at least 8 characters, an uppercase letter (A-Z), a number (0-9) and a special character (such as ! @ # $ %)');
+    expect(mockDb.calls()).toHaveLength(0);
+  });
+
+  test('TC-AR-52b 400 when a long password has no uppercase, number or special character (16 Dec 2026)', async () => {
+    const res = await request(makeApp())
+      .post('/api/auth/reset-password')
+      .send({ token: 'abc123', password: 'newpassword' });
+    expect(res.status).toBe(400);
+    expect(res.body.message).toMatch(/needs an uppercase letter.*a number.*a special character/);
+    // the link is not touched: a refused password leaves it usable
+    expect(mockDb.calls()).toHaveLength(0);
   });
 
   test('TC-AR-53 200 on valid token + password reset', async () => {
@@ -510,7 +521,7 @@ describe('POST /api/auth/reset-password', () => {
 
     const res = await request(makeApp())
       .post('/api/auth/reset-password')
-      .send({ token: 'valid-reset-token', password: 'newpassword1' });
+      .send({ token: 'valid-reset-token', password: 'NewPass#2026' });
 
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
@@ -522,7 +533,7 @@ describe('POST /api/auth/reset-password', () => {
 
     const res = await request(makeApp())
       .post('/api/auth/reset-password')
-      .send({ token: 'bad-token', password: 'newpassword1' });
+      .send({ token: 'bad-token', password: 'NewPass#2026' });
 
     expect(res.status).toBe(400);
     expect(res.body.message).toMatch(/invalid|expired/i);
