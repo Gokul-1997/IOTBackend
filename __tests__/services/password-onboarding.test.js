@@ -50,26 +50,70 @@ test('a failed setup token write rolls back the account and sends no email', asy
 });
 
 test('forgot password replaces old links inside a transaction and does not change the password', async () => {
-  mockDb.queueResponse({ rows: [{ id: 77, email: customer.admin_email }], rowCount: 1 });
-  await auth.sendResetLink(customer.admin_email);
+  mockDb.queueResponse({ rows: [{ id: 77, email: customer.admin_email, is_active: true, company_active: true }], rowCount: 1 });
+  await expect(auth.sendResetLink(customer.admin_email)).resolves.toEqual({ email: customer.admin_email, delivery: 'sent' });
   const calls = mockDb.allCalls();
   expect(calls.some(c => /pg_advisory_xact_lock/.test(c.text))).toBe(true);
   expect(calls.at(-1).text).toBe('COMMIT');
   expect(calls.some(c => /UPDATE users SET password_hash/.test(c.text))).toBe(false);
-  const mail = sendBulkEmails.mock.calls[0][0];
-  expect(mail).toMatchObject({ recipients: [customer.admin_email], subject: 'Reset your STM Mexa IoT password' });
+  const mail = sendEmail.mock.calls[0][0];
+  expect(mail).toMatchObject({ to: customer.admin_email, subject: 'Reset your STM Mexa IoT password' });
   expect(mail.html).toContain('15 minutes');
   expect(mail.text).toContain('Your password will stay the same');
   const token = mail.text.match(/reset-password\/([a-f0-9]{64})/)[1];
   expect(calls.find(c => /INSERT INTO password_reset_tokens/.test(c.text)).params[1]).not.toBe(token);
 });
 
-test('unknown/inactive accounts receive no email and no reset token', async () => {
+/* Forgot password says what happened (17 Dec 2026): it used to answer "If the
+   account exists, a reset link has been sent" to every address. */
+test('an email with no account is told so: no email, no reset link', async () => {
   mockDb.queueResponse({ rows: [], rowCount: 0 });
-  await auth.sendResetLink('unknown@example.test');
-  expect(sendBulkEmails).not.toHaveBeenCalled();
+  await expect(auth.sendResetLink('unknown@example.test')).rejects.toEqual({
+    status: 404, code: 'NO_ACCOUNT',
+    message: 'No account uses this email. Check the spelling, or ask your company admin to add you.'
+  });
+  expect(sendEmail).not.toHaveBeenCalled();
   expect(mockDb.connect).not.toHaveBeenCalled();
-  expect(mockDb.calls()[0].text).toMatch(/u.is_active = true/);
+});
+
+test('the email is found whatever its case or spaces; an exact match wins', async () => {
+  mockDb.queueResponse({ rows: [{ id: 77, email: customer.admin_email, is_active: true, company_active: true }], rowCount: 1 });
+  await auth.sendResetLink('  Admin@Example.TEST ');
+  const lookup = mockDb.allCalls()[0];
+  expect(lookup.text).toMatch(/WHERE lower\(u\.email\) = lower\(\$1\)/);
+  expect(lookup.text).toMatch(/ORDER BY \(u\.email = \$1\) DESC/);
+  expect(lookup.params).toEqual(['Admin@Example.TEST']);
+  // the mail goes to the address on the account
+  expect(sendEmail.mock.calls[0][0].to).toBe(customer.admin_email);
+});
+
+test('a turned-off account is told so: no email, no reset link', async () => {
+  mockDb.queueResponse({ rows: [{ id: 77, email: customer.admin_email, is_active: false, company_active: true }], rowCount: 1 });
+  await expect(auth.sendResetLink(customer.admin_email)).rejects.toMatchObject({ status: 403, code: 'ACCOUNT_INACTIVE' });
+  expect(sendEmail).not.toHaveBeenCalled();
+  expect(mockDb.connect).not.toHaveBeenCalled();
+});
+
+test('when the mail server refuses the email, the person is told it was not sent', async () => {
+  mockDb.queueResponse({ rows: [{ id: 77, email: customer.admin_email, is_active: true, company_active: true }], rowCount: 1 });
+  sendEmail.mockRejectedValueOnce(new Error('535 BadCredentials'));
+  await expect(auth.sendResetLink(customer.admin_email)).rejects.toEqual({
+    status: 503, code: 'EMAIL_NOT_SENT',
+    message: 'The reset email could not be sent right now. Try again in a few minutes. If it keeps failing, ask your company admin to set a new password for you.'
+  });
+});
+
+test('a mail server slower than 15 s: the person is told the email is on its way', async () => {
+  jest.useFakeTimers();
+  try {
+    mockDb.queueResponse({ rows: [{ id: 77, email: customer.admin_email, is_active: true, company_active: true }], rowCount: 1 });
+    sendEmail.mockImplementationOnce(() => new Promise(() => {}));     // never answers
+    const asked = auth.sendResetLink(customer.admin_email);
+    await jest.advanceTimersByTimeAsync(15_000);
+    await expect(asked).resolves.toEqual({ email: customer.admin_email, delivery: 'slow' });
+  } finally {
+    jest.useRealTimers();
+  }
 });
 
 test('using a link atomically claims it, invalidates all other links and revokes sessions', async () => {

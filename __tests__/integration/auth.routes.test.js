@@ -67,7 +67,7 @@ beforeEach(() => resetDb());
 
 // ── build test app ────────────────────────────────────────────────────────────
 
-function makeApp() {
+function makeApp({ sendEmail = jest.fn(async () => 'sent') } = {}) {
   jest.resetModules();
   jest.doMock('../../src/db', () => mockDb);
   jest.doMock('bcrypt', () => ({
@@ -78,7 +78,7 @@ function makeApp() {
     sign:   jest.fn(() => 'signed-access-token'),
     verify: jest.fn()
   }));
-  jest.doMock('../../src/utils/nodemailer', () => ({ sendBulkEmails: jest.fn() }));
+  jest.doMock('../../src/utils/nodemailer', () => ({ sendBulkEmails: jest.fn(), sendEmail }));
 
   const router = require('../../src/auth/auth.routes');
   const app    = express();
@@ -446,27 +446,62 @@ describe('POST /api/auth/forgot-password', () => {
     expect(res.body.errors[0]).toMatch(/valid email/i);
   });
 
-  test('TC-AR-42 200 when user exists (does not reveal whether email sent)', async () => {
-    mockDb.queueResponse({ rows: [{ id: 1, email: 'user@x.com' }], rowCount: 1 });
-    mockDb.queueResponse({ rows: [], rowCount: 1 }); // INSERT reset token
+  const ACCOUNT = { id: 1, email: 'user@x.com', is_active: true, company_active: true };
+
+  test('TC-AR-42 200 when the email is sent, naming where it went', async () => {
+    mockDb.queueResponse({ rows: [ACCOUNT], rowCount: 1 });
 
     const res = await request(makeApp())
       .post('/api/auth/forgot-password')
       .send({ email: 'user@x.com' });
 
     expect(res.status).toBe(200);
-    expect(res.body.message).toMatch(/reset link/i);
+    expect(res.body).toMatchObject({ success: true, email: 'user@x.com', delivery: 'sent' });
+    expect(res.body.message).toBe('We sent a password reset link to user@x.com. It works for 15 minutes. If it is not in your inbox, check the spam folder.');
   });
 
-  test('TC-AR-43 200 even when user does NOT exist (no account enumeration)', async () => {
+  // 17 Dec 2026, the user's call: an email with no account is told so, not "if the account exists"
+  test('TC-AR-43 404 when no account uses the email, saying so', async () => {
     mockDb.queueResponse({ rows: [], rowCount: 0 });
 
     const res = await request(makeApp())
       .post('/api/auth/forgot-password')
       .send({ email: 'ghost@x.com' });
 
-    expect(res.status).toBe(200);
-    expect(res.body.message).toMatch(/reset link/i);
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ success: false, code: 'NO_ACCOUNT',
+      message: 'No account uses this email. Check the spelling, or ask your company admin to add you.' });
+  });
+
+  test('TC-AR-44 403 for a turned-off account or a disabled company, each with its reason', async () => {
+    mockDb.queueResponse({ rows: [{ ...ACCOUNT, is_active: false }], rowCount: 1 });
+    let res = await request(makeApp()).post('/api/auth/forgot-password').send({ email: 'user@x.com' });
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('ACCOUNT_INACTIVE');
+    expect(res.body.message).toMatch(/turned off.*Ask your company admin/);
+
+    mockDb.queueResponse({ rows: [{ ...ACCOUNT, company_active: false }], rowCount: 1 });
+    res = await request(makeApp()).post('/api/auth/forgot-password').send({ email: 'user@x.com' });
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('COMPANY_DISABLED');
+  });
+
+  test('TC-AR-45 503 when the mail server refuses the email, instead of claiming it was sent', async () => {
+    mockDb.queueResponse({ rows: [ACCOUNT], rowCount: 1 });
+    const app = makeApp({ sendEmail: jest.fn(async () => { throw new Error('535 BadCredentials'); }) });
+
+    const res = await request(app).post('/api/auth/forgot-password').send({ email: 'user@x.com' });
+
+    expect(res.status).toBe(503);
+    expect(res.body.code).toBe('EMAIL_NOT_SENT');
+    expect(res.body.message).toMatch(/could not be sent right now/);
+  });
+
+  test('TC-AR-46 a database failure is a plain 500, never a claim about the account', async () => {
+    mockDb.queueError(new Error('connection reset'));
+    const res = await request(makeApp()).post('/api/auth/forgot-password').send({ email: 'user@x.com' });
+    expect(res.status).toBe(500);
+    expect(res.body.message).not.toMatch(/No account|sent/);
   });
 });
 

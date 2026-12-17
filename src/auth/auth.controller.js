@@ -53,22 +53,28 @@ exports.logout = async (req, res) => {
 
 exports.forgotPassword = async (req, res) => {
   try {
-    const { email } = req.body;
+    const email = String(req.body?.email || '').trim();
     if (!email) {
       return res.status(400).json({ success: false, message: 'Email required' });
     }
 
-    await service.sendResetLink(email);
+    const { email: sentTo, delivery } = await service.sendResetLink(email);
 
+    /* Say what happened, in words the person can act on (17 Dec 2026). */
     res.json({
       success: true,
-      message: 'If the account exists, a reset link has been sent'
+      email: sentTo,
+      delivery,
+      message: delivery === 'slow'
+        ? `A reset link is on its way to ${sentTo}, but the mail server is slow. If it has not arrived in 10 minutes, try again.`
+        : `We sent a password reset link to ${sentTo}. It works for 15 minutes. If it is not in your inbox, check the spam folder.`
     });
-  } catch {
-    res.status(500).json({
-      success: false,
-      message: 'Unable to process request'
-    });
+  } catch (e) {
+    // no account, turned off, company off, email not sent: each with its own answer
+    if (e?.code && Number(e.status) >= 400 && Number(e.status) < 600) {
+      return res.status(e.status).json({ success: false, code: e.code, message: e.message });
+    }
+    return sendError(e, req, res, { success: false });
   }
 };
 

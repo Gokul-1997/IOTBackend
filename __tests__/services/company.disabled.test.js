@@ -176,11 +176,14 @@ describe('token refresh', () => {
 });
 
 describe('forgot password', () => {
-  test('no reset mail for someone in a disabled company', async () => {
-    mockDb.queueResponse({ rows: [], rowCount: 0 });       // the company filter finds no one
-    await auth.sendResetLink('admin@pacpl.test');
-    expect(mockDb.calls()[0].text).toMatch(/COALESCE\(c\.is_active, true\)/);
-    expect(sendBulkEmails).not.toHaveBeenCalled();
+  test('no reset mail for someone in a disabled company — and they are told why (17 Dec 2026)', async () => {
+    mockDb.queueResponse({ rows: [{ id: 9, email: 'admin@pacpl.test', is_active: true, company_active: false }], rowCount: 1 });
+    await expect(auth.sendResetLink('admin@pacpl.test')).rejects.toMatchObject({
+      status: 403, code: 'COMPANY_DISABLED', message: "Your company's access has been turned off. Contact S&T to turn it back on."
+    });
+    expect(mockDb.calls()[0].text).toMatch(/COALESCE\(c\.is_active, true\) AS company_active/);
+    expect(require('../../src/utils/nodemailer').sendEmail).not.toHaveBeenCalled();
+    expect(mockDb.calls()).toHaveLength(1);              // no reset link is made
   });
 });
 

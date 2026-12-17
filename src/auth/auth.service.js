@@ -3,7 +3,7 @@ const jwt = require('jsonwebtoken');
 const db = require('../db');
 const crypto = require('crypto');
 const { revisionOf, invalidateUsers } = require('../lib/auth-revision');
-const { sendBulkEmails } = require('../utils/nodemailer');
+const { sendEmail } = require('../utils/nodemailer');
 const { generateResetPasswordEmail } = require('../utils/nodemailer/emailTemplates/generateResetPasswordTemplate');
 
 const { createPasswordLink, savePasswordLink, lockPasswordLinks } = require('../lib/password-links');
@@ -331,20 +331,52 @@ exports.refresh = async (refreshToken, req) => {
 };
 
 /* =========================================================
-   RESET PASSWORD (keep your flow, just add cleanup)
+   RESET PASSWORD
+
+   Forgot password says plainly what happened (17 Dec 2026, the user's call):
+   no account with that email, an account that is turned off, the email sent,
+   or the email not sent. It used to answer "If the account exists, a reset
+   link has been sent" to everything — even an address with no account, and
+   even when the mail server refused the message — so nobody could tell what
+   to do next. Telling who has an account is held back by the rate limits on
+   this route: per address and per email (middleware/rateLimit).
    ========================================================= */
-exports.sendResetLink = async (email) => {
-  // no reset mail for a disabled company: the new password couldn't be used
+/** How long the page waits for the mail server before saying the email is on its way. */
+const RESET_MAIL_WAIT_MS = 15_000;
+
+const NO_ACCOUNT = {
+  status: 404, code: 'NO_ACCOUNT',
+  message: 'No account uses this email. Check the spelling, or ask your company admin to add you.'
+};
+const ACCOUNT_INACTIVE = {
+  status: 403, code: 'ACCOUNT_INACTIVE',
+  message: 'This account is turned off, so its password cannot be reset. Ask your company admin to turn it back on.'
+};
+const EMAIL_NOT_SENT = {
+  status: 503, code: 'EMAIL_NOT_SENT',
+  message: 'The reset email could not be sent right now. Try again in a few minutes. If it keeps failing, ask your company admin to set a new password for you.'
+};
+
+/** Sends the reset link. Resolves { email, delivery: 'sent' | 'slow' }; throws
+ *  NO_ACCOUNT, ACCOUNT_INACTIVE, COMPANY_DISABLED or EMAIL_NOT_SENT. */
+exports.sendResetLink = async (rawEmail) => {
+  const email = String(rawEmail || '').trim();
+  // the address as typed, in any case; an exact match wins if two differ only by case
   const userRes = await db.query(
-    `SELECT u.id, u.email FROM users u
+    `SELECT u.id, u.email, u.is_active, COALESCE(c.is_active, true) AS company_active
+       FROM users u
        LEFT JOIN companies c ON c.id = u.company_id
-      WHERE u.email = $1 AND u.is_active = true AND COALESCE(c.is_active, true)`,
+      WHERE lower(u.email) = lower($1)
+      ORDER BY (u.email = $1) DESC, u.id
+      LIMIT 1`,
     [email]
   );
-
-  if (userRes.rowCount === 0) return; // do not reveal
+  if (userRes.rowCount === 0) throw { ...NO_ACCOUNT };
 
   const user = userRes.rows[0];
+  // no reset mail for a disabled company or a turned-off account: the new password couldn't be used
+  if (!user.company_active) throw { ...COMPANY_DISABLED };
+  if (!user.is_active) throw { ...ACCOUNT_INACTIVE };
 
   const link = createPasswordLink();
   const client = await db.connect();
@@ -359,13 +391,19 @@ exports.sendResetLink = async (email) => {
     client.release();
   }
 
-  // Bulk delivery keeps the public response identical for unknown accounts
-  // and SMTP failures. The mail helper records delivery errors for support.
-  await sendBulkEmails({
-    recipients: [user.email],
+  // the mail server's own answer decides what the person is told
+  const sent = sendEmail({
+    to: user.email,
     subject: 'Reset your STM Mexa IoT password',
     ...generateResetPasswordEmail(link.url, user.email)
-  });
+  }).then(() => 'sent', () => 'failed');
+  let waited;
+  const delivery = await Promise.race([
+    sent, new Promise(resolve => { waited = setTimeout(resolve, RESET_MAIL_WAIT_MS, 'slow'); })
+  ]).finally(() => clearTimeout(waited));
+
+  if (delivery === 'failed') throw { ...EMAIL_NOT_SENT };
+  return { email: user.email, delivery };
 };
 
 exports.resetPassword = async (token, password) => {

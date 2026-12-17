@@ -9,7 +9,7 @@ const app = express();
 
 app.set('trust proxy', 1);
 
-const { standardLimiter, authLimiter, loginAccountLimiter, passwordLimiter } = require('./middleware/rateLimit.middleware');
+const { standardLimiter, authLimiter, loginAccountLimiter, passwordLimiter, forgotAddressLimiter, forgotEmailLimiter } = require('./middleware/rateLimit.middleware');
 
 app.disable('x-powered-by');
 
@@ -91,6 +91,8 @@ roleService.seedPagePermissions()
    app.use('/auth', …) while the routes are under /api/auth, so it never ran. */
 app.use('/api/auth/login', authLimiter, loginAccountLimiter);
 app.use(['/api/auth/forgot-password', '/api/auth/reset-password'], passwordLimiter);
+// forgot password tells whether an email has an account: held back per address and per email
+app.use('/api/auth/forgot-password', forgotAddressLimiter, forgotEmailLimiter);
 
 // a company's change through the API puts its shared dashboard answers out of date (dashboard/cache.js)
 app.use(require('./dashboard/cache').invalidateOnWrite);

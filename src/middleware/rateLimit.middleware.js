@@ -112,6 +112,34 @@ const passwordLimiter = rateLimit({
   message: { success: false, message: 'Too many password reset requests. Try again in 15 minutes.' },
 });
 
+/* Forgot password says whether an email has an account (17 Dec 2026), so
+   asking is held back harder than the reset itself: 10 emails per address in
+   15 minutes is plenty for someone who mistyped theirs and far too slow to
+   go through a list of addresses. Per email, 5 in 15 minutes keeps anyone
+   from filling a person's inbox with reset mails from many addresses. */
+const forgotAddressLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  store: makeStore('rl:forgot:'),
+  skip: (req) => req.method !== 'POST' || !isRedisReady(),
+  passOnStoreError: true,
+  keyGenerator: (req) => ipKeyGenerator(req.ip),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, code: 'TOO_MANY', message: 'Too many reset requests from this network. Wait 15 minutes, then try again.' },
+});
+const forgotEmailLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  store: makeStore('rl:forgotmail:'),
+  skip: (req) => req.method !== 'POST' || !isRedisReady(),
+  passOnStoreError: true,
+  keyGenerator: (req) => String(req.body?.email || '').trim().toLowerCase(),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, code: 'TOO_MANY', message: 'Too many reset requests for this email. Use the newest email you received, or wait 15 minutes and try again.' },
+});
+
 /* Device API: wrong or revoked tokens, counted per address — someone
    trying tokens is cut off long before they could matter (a token is 256
    random bits; this is about load, and about noticing). */
@@ -163,6 +191,6 @@ const assistantLimiter = [
 ];
 
 module.exports = {
-  standardLimiter, authLimiter, loginAccountLimiter, passwordLimiter,
+  standardLimiter, authLimiter, loginAccountLimiter, passwordLimiter, forgotAddressLimiter, forgotEmailLimiter,
   deviceFailLimiter, deviceLimiter, assistantLimiter, whoIsAsking
 };
