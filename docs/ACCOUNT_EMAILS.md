@@ -28,17 +28,34 @@ select a valid public HTTPS site, preferring the STM Mexa production site.
 Localhost HTTP is accepted only outside production. Invalid explicit public
 URLs fail before company creation. Browser allowlists belong in `CORS_ORIGINS`.
 
-`EMAIL_USER` and `EMAIL_PASS` authenticate the existing Gmail SMTP transport.
-Use a valid Gmail app password in the server's secret environment; never commit
-it or put it in a support message. The sender display name is **STM Mexa IoT**;
-the sender address remains the authenticated mailbox.
+Welcome emails, password resets, emailed reports and alarm emails share the
+same SMTP settings. For STM MEXA, the sender is **STM Mexa IoT
+<noreply@stmmexa.com>**. Keep the app password in the API server's secret
+environment.
 
-After updating the server environment and API code, restart its configured PM2
-process with `--update-env`. Deploy the frontend production build as well.
-Run `node scripts/email-check.js` from the API folder to verify SMTP login
-without sending a message. Error `535` means Gmail rejected authentication.
-The script's optional `--to` flag sends an actual message, so use it only with
-explicit authorization.
+```dotenv
+EMAIL_SMTP_HOST=smtppro.zoho.in
+EMAIL_SMTP_PORT=465
+EMAIL_USER=noreply@stmmexa.com
+EMAIL_PASS=<Zoho app password>
+```
+
+The example uses Zoho India for a paid organization. Use the host shown under
+the mailbox's [Zoho SMTP server settings](https://www.zoho.com/mail/help/zoho-smtp.html).
+Port 465 uses implicit TLS and port 587 requires STARTTLS. If the sender is an
+authorized Zoho alias, set `EMAIL_FROM=noreply@stmmexa.com` and authenticate
+with the alias's mailbox in `EMAIL_USER`.
+
+Changing mail providers uses the same API mailer and templates. Set
+`EMAIL_SMTP_HOST=smtp.gmail.com`, the Gmail account as `EMAIL_USER`, and its
+app password as `EMAIL_PASS` for Gmail. Leave `EMAIL_FROM` unset to send from
+the authenticated mailbox. For other providers, use their authenticated SMTP
+host and port with the same settings. The API uses one SMTP account at a time.
+
+Run `node scripts/email-check.js` with the new settings before restarting
+`iot-app` with `pm2 restart iot-app --update-env`. Verification signs in
+without sending mail. The optional `--to` flag sends one test email to the
+specified address. Verify the received From address before closing the change.
 
 ## Verification
 

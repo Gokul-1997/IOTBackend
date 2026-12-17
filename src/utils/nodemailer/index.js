@@ -1,21 +1,29 @@
 const nodemailer = require('nodemailer');
+const { smtpSettings } = require('./settings');
 require('dotenv').config();
 
-const transporter = nodemailer.createTransport({
-  host: "smtp.gmail.com",
-  port: 465,
-  secure: true,
-  auth: {
-    user: process.env.EMAIL_USER,
-    pass: process.env.EMAIL_PASS,
-  }
-});
+let connection;
 
+function getConnection() {
+  if (!connection) {
+    const { host, port, user, pass, from } = smtpSettings();
+    const transporter = nodemailer.createTransport({
+      host,
+      port,
+      secure: port === 465,
+      requireTLS: port === 587,
+      auth: { user, pass }
+    });
+    connection = { transporter, from };
+  }
+  return connection;
+}
 
 async function sendEmail({ to, subject, html, text, attachments = [] }) {
   try {
+    const { transporter, from } = getConnection();
     const mailOptions = {
-      from: { name: 'STM Mexa IoT', address: process.env.EMAIL_USER },
+      from: { name: 'STM Mexa IoT', address: from },
       to,
       subject,
       html,
@@ -47,8 +55,8 @@ async function sendBulkEmails({ recipients = [], subject, html, text, attachment
 }
 
 /** Sign in to the mail server without sending anything (scripts/email-check.js). */
-function verify() {
-  return transporter.verify();
+async function verify() {
+  return getConnection().transporter.verify();
 }
 
 module.exports = {
