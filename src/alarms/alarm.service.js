@@ -4,6 +4,7 @@ const { announceUnread } = require('../notifications/notification.service');
 const readScope = require('../lib/read-scope');
 const { tableQuery } = require('../lib/table-query');
 const { machineOrder } = require('../lib/machine-order');
+const { isCriticalSeverity } = require('../dashboard/severity');
 
 exports.createAlarm = async ({ company_id, machine_id, alarm_type, severity, message }) => {
   // Check if there's already an open alarm for this machine+type
@@ -140,10 +141,11 @@ exports.resolveAlarm = async ({ alarm_id, resolved_by, resolution_note, company_
     `UPDATE machine_alarms a
      SET is_resolved = true, resolved_by = $1, resolved_at = NOW(), resolution_note = $2
      WHERE a.id = $3 AND a.company_id = $4${readScope.plantSql('a.machine_id')}
+       AND a.is_resolved IS NOT TRUE
      RETURNING *`,
     [resolved_by, resolution_note || null, alarm_id, company_id]
   );
-  if (!result.rowCount) throw { status: 404, message: 'Alarm not found' };
+  if (!result.rowCount) throw { status: 404, message: 'Alarm not found or already resolved' };
   return result.rows[0];
 };
 
@@ -167,7 +169,8 @@ exports.resolveAlarm = async ({ alarm_id, resolved_by, resolution_note, company_
  * status (on = still on the machine, cleared, resolved) and code; search the
  * alarm text and the machine.
  */
-const SEVERITY_SQL = `CASE WHEN UPPER(a.severity) = 'CRITICAL' THEN 'CRITICAL' ELSE 'NORMAL' END`;
+const CRITICAL_SQL = isCriticalSeverity('BTRIM(a.severity)');
+const SEVERITY_SQL = `CASE WHEN ${CRITICAL_SQL} THEN 'CRITICAL' ELSE 'NORMAL' END`;
 const STATE_SQL = `CASE WHEN a.is_resolved THEN 'resolved' WHEN a.ended_at IS NULL THEN 'on' ELSE 'cleared' END`;
 const ALARM_TABLE = {
   sort: {
@@ -219,8 +222,8 @@ exports.getAlarms = async (q) => {
   const base = [...conditions];
   const baseParams = [...params];
   conditions.push(...tableQuery(q, { filter: { severity: SEVERITY_SQL } }, params).where);
-  if (sev === 'CRITICAL') conditions.push(`UPPER(a.severity) = 'CRITICAL'`);
-  if (sev === 'NORMAL')   conditions.push(`UPPER(a.severity) <> 'CRITICAL'`);
+  if (sev === 'CRITICAL') conditions.push(CRITICAL_SQL);
+  if (sev === 'NORMAL')   conditions.push(`(${CRITICAL_SQL}) IS NOT TRUE`);
   i = params.length + 1;
 
   const whereOf = list => (list.length ? `WHERE ${list.join(' AND ')}` : 'WHERE TRUE') + readScope.plantSql('a.machine_id');
@@ -247,7 +250,7 @@ exports.getAlarms = async (q) => {
     ),
     db.query(
       `SELECT COUNT(*)::int AS total,
-              COUNT(*) FILTER (WHERE UPPER(a.severity) = 'CRITICAL')::int AS critical,
+              COUNT(*) FILTER (WHERE ${CRITICAL_SQL})::int AS critical,
               COUNT(*) FILTER (WHERE a.ended_at IS NULL)::int AS still_on,
               COUNT(DISTINCT a.machine_id)::int AS machines
        ${FROM} ${whereOf(base)}`,

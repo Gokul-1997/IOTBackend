@@ -350,6 +350,67 @@ exports.getPreventiveDashboard = async (req) => {
   };
 };
 
+/*
+ * Current breakdowns are a fleet snapshot, independent of the seven-day
+ * PM history. Group before joining the sources so two tickets and three
+ * alarms on one machine count once and neither source multiplies the other.
+ * Upcoming routine work is scheduled in advance and is not a breakdown.
+ */
+exports.getBreakdowns = async ({ user, query }) => {
+  const machine = parseMachineId(query.machine_id);
+  const params = machine ? [user.company_id, machine] : [user.company_id];
+  const sources = `
+    WITH issues AS (
+      SELECT t.machine_id, t.id AS ticket_id, NULL::bigint AS alarm_id, t.created_at AS issue_at
+        FROM maintenance_tickets t
+       WHERE t.company_id = $1 ${machine ? 'AND t.machine_id = $2' : ''}
+         AND t.status IN ('OPEN', 'ASSIGNED', 'IN_PROGRESS')
+         AND (t.issue_type IN ('BREAKDOWN', 'ALARM', 'PREVENTIVE')
+              OR (t.issue_type <> 'PERIODIC' AND (t.assigned_to IS NOT NULL OR t.status IN ('ASSIGNED','IN_PROGRESS'))))
+      UNION ALL
+      SELECT a.machine_id, NULL::bigint, a.id, a.started_at
+        FROM machine_alarms a
+       WHERE a.company_id = $1 ${machine ? 'AND a.machine_id = $2' : ''}
+         -- Marking a repair resolved cannot clear an alarm on the controller.
+         AND a.ended_at IS NULL
+         AND UPPER(TRIM(a.alarm_type)) NOT IN ('OFFLINE', 'LOW_PERFORMANCE')
+         AND (${severityClass('TRIM(a.severity)')}) <> 'INFORMATION'
+    ), affected AS (
+      SELECT m.id AS machine_id, m.machine_serial_no,
+             COUNT(i.ticket_id)::int AS ticket_count,
+             (array_agg(i.ticket_id ORDER BY i.issue_at DESC NULLS LAST, i.ticket_id DESC)
+                FILTER (WHERE i.ticket_id IS NOT NULL))[1] AS ticket_id,
+             COUNT(i.alarm_id)::int AS alarm_count,
+             (array_agg(i.alarm_id ORDER BY i.issue_at DESC NULLS LAST, i.alarm_id DESC)
+                FILTER (WHERE i.alarm_id IS NOT NULL))[1] AS alarm_id
+        FROM issues i JOIN machines m ON m.id = i.machine_id
+       WHERE m.company_id = $1 AND m.is_active${plantSql('m.id')}
+       GROUP BY m.id, m.machine_serial_no
+    )`;
+  const total = 'SELECT COUNT(*)::int AS total FROM affected';
+  if (query.count === 'true') {
+    const { rows } = await db.query(`${sources} ${total}`, params);
+    return rows[0];
+  }
+  const { limit, page, offset } = parsePaging(query);
+  // A left join keeps the real total if the last issue on this page just cleared.
+  const { rows } = await db.query(`${sources}
+    SELECT n.total, p.*, t.title, t.status, a.alarm_type, a.alarm_code, a.started_at
+      FROM (${total}) n LEFT JOIN (
+        SELECT * FROM affected m
+         ORDER BY ${machineOrder('m.machine_serial_no')}, m.machine_id
+         LIMIT $${params.length + 1} OFFSET $${params.length + 2}
+      ) p ON TRUE
+      LEFT JOIN maintenance_tickets t ON t.id = p.ticket_id AND t.company_id = $1
+      LEFT JOIN machine_alarms a ON a.id = p.alarm_id AND a.company_id = $1
+     ORDER BY ${machineOrder('p.machine_serial_no')}, p.machine_id`, [...params, limit, offset]);
+  const count = rows[0].total;
+  return {
+    total: count, page, limit, totalPages: Math.max(1, Math.ceil(count / limit)),
+    data: rows.filter(row => row.machine_id != null).map(({ total, ...row }) => row)
+  };
+};
+
 /* ── threshold rule management ──────────────────────────────── */
 
 exports.listThresholds = async (companyId) => {

@@ -10,7 +10,7 @@ const SECTIONS = [
     id: 'navigation', title: 'Where things are in MEXA',
     keywords: 'menu navigate find page where open screen dashboard analytics master admin profile settings sign out logout',
     text: `Menus along the top (each person sees only what their role allows):
-- Dashboards: Live Dashboard (every machine right now), Factory Overall, Maintenance, Breakdown, Schedule, Alarms, Downtime, Operators, OEE, Energy.
+- Dashboards: Live Dashboard (every machine right now), Factory 360°, Health, Schedule (including Breakdown), Alarms, Downtime, Operators, OEE, Energy.
 - Analytics: Reports, Charts, Quality, Maintenance Report.
 - Alarms (active alarms to deal with), Downtime (record why a machine stopped), Maintenance (tickets, schedules, logs).
 - Master: Machines, Program Transfer, Component, Job, Lines, Shifts, Operators, Energy Tariff, Machine Hour Rates.
@@ -18,10 +18,10 @@ const SECTIONS = [
 The bell (top right) holds notifications; your name opens Profile, Settings and Sign out.`
   },
   {
-    id: 'live', title: 'Live Dashboard and Factory Overall',
-    keywords: 'live running idle offline breakdown status now current machine state real time factory overall timeline spindle detail',
+    id: 'live', title: 'Live Dashboard and Factory 360°',
+    keywords: 'live running idle offline breakdown status now current machine state real time factory overall 360 timeline spindle detail',
     text: `- Dashboards → Live Dashboard shows every machine right now: running, idle, in alarm (breakdown) or offline (no data for over a minute). Open a machine for its detail, timeline and spindle data.
-- Dashboards → Factory Overall shows the whole factory for a day or a shift: production, OEE, downtime, alarms and energy, with each figure linked to the page behind it.`
+- Dashboards → Factory 360° shows the whole factory for a day or a shift: production, OEE, downtime, alarms and energy, with each figure linked to the page behind it.`
   },
   {
     id: 'reports', title: 'Reports and downloads',
@@ -51,6 +51,7 @@ The bell (top right) holds notifications; your name opens Profile, Settings and 
     id: 'alarms', title: 'Alarms and alarm notifications',
     keywords: 'alarm alarms critical notification notify alert inbox resolve severity settings',
     text: `- Alarms (top menu) lists active alarms to deal with; Dashboards → Alarms shows counts, top machines and trends for a period.
+- In Alarms Details, people with Resolve access can record a repair and an optional note. An alarm stays open until the machine clears it.
 - Settings → Alarm notifications: "Receive alarm notifications" puts critical alarm alerts in your web and mobile inbox. A company admin can also have critical alarms notified immediately for the whole company.`
   },
   {
@@ -64,7 +65,8 @@ The bell (top right) holds notifications; your name opens Profile, Settings and 
     id: 'maintenance', title: 'Maintenance: tickets, schedules and reports',
     keywords: 'maintenance ticket tickets repair breakdown schedule schedules preventive periodic log logs technician assign mttr pm service',
     text: `- Maintenance (top menu): raise and assign tickets and follow them through to resolved, plan maintenance schedules, and log the work done.
-- Dashboards → Maintenance shows machine condition; Breakdown shows alarm-related maintenance; Schedule plans service by calendar.
+- Dashboards → Health shows machine condition. In Schedule → Maintenance Details, use Add schedule in the Maintenance Plan.
+- Breakdown Count opens Schedule → Breakdown. Each machine with open repair work or an active fault appears once.
 - Analytics → Maintenance Report: repairs, tickets and repair time, to download.`
   },
   {

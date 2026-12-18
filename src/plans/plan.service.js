@@ -23,8 +23,8 @@ const APP_MODULES = [
      `page:dashboard:live:` and the frontend matches on prefixes, so naming
      these `dashboard:factory` and so on would have let anyone holding a
      single live-dashboard widget through the old guard for all nine. */
-  { key: 'analytics-factory',     label: 'Factory Overall',        group: 'Analytics', actions: ['view'] },
-  { key: 'analytics-maintenance', label: 'Machine Health',        group: 'Analytics', actions: ['view'] },
+  { key: 'analytics-factory',     label: 'Factory 360°',           group: 'Analytics', actions: ['view'] },
+  { key: 'analytics-maintenance', label: 'Health',                 group: 'Analytics', actions: ['view'] },
   { key: 'analytics-preventive', label: 'Schedule · Breakdown', group: 'Analytics',
     actions: ['view', 'rules', 'edit', 'delete', 'generate'],
     actionLabels: { view: 'View breakdown tickets', rules: 'View alarm rules', edit: 'Add or edit alarm rules',

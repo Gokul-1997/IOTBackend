@@ -577,6 +577,14 @@ exports.preventive = async (req, res) => {
   }
 };
 
+exports.breakdowns = async (req, res) => {
+  try {
+    return await sendShared(res, 'breakdowns', req, () => preventiveSvc.getBreakdowns(req), { live: true });
+  } catch (err) {
+    return sendError(err, req, res, { status: 'error' });
+  }
+};
+
 /* Threshold rules — what turns repeated alarms into PM tickets. */
 exports.listThresholds = async (req, res) => {
   try {

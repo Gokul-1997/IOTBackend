@@ -87,6 +87,7 @@ describe('the alert settings are the company admin\'s', () => {
 });
 
 describe('the list', () => {
+  const critical = "UPPER(BTRIM(a.severity)) IN ('CRITICAL', 'FATAL', 'EMERGENCY')";
   const run = async (query) => {
     const app = makeApp(admin());
     mockDb.queueResponse(grants(), ...listReplies());
@@ -103,9 +104,17 @@ describe('the list', () => {
     expect(count.text).toMatch(/a\.is_resolved = \$2/);
   });
 
-  test('severity CRITICAL and NORMAL (anything not critical)', async () => {
-    expect((await run({ severity: 'CRITICAL' })).count.text).toMatch(/UPPER\(a\.severity\) = 'CRITICAL'/);
-    expect((await run({ severity: 'normal' })).count.text).toMatch(/UPPER\(a\.severity\) <> 'CRITICAL'/);
+  test.each(['true', 'false'])('controller state active=%s is independent of resolution', async active => {
+    const { count } = await run({ active });
+    expect(count.text).toContain(active === 'true' ? 'a.ended_at IS NULL' : 'a.ended_at IS NOT NULL');
+    expect(count.text).not.toContain('a.is_resolved');
+  });
+
+  test('Critical only and its complement use the same priorities as notifications', async () => {
+    const { count, page } = await run({ severity: 'CRITICAL' });
+    expect(count.text).toContain(critical);
+    expect(page.text).toContain(critical);
+    expect((await run({ severity: 'normal' })).count.text).toContain(`(${critical}) IS NOT TRUE`);
   });
 
   test('active alarms come first, then newest', async () => {
@@ -153,7 +162,8 @@ describe('the list', () => {
     const summaryWhere = summary.text.split('FROM machine_alarms a')[1];
     expect(summaryWhere).toMatch(/a\.company_id = \$1 AND a\.machine_id = \$2 AND a\.is_resolved = \$3/);
     expect(summaryWhere).not.toMatch(/severity/);                 // the switch's counts stay put while it filters
-    expect(count.text).toMatch(/UPPER\(a\.severity\) = 'CRITICAL'/);
+    expect(count.text).toContain(critical);
+    expect(summary.text).toContain(`COUNT(*) FILTER (WHERE ${critical})::int AS critical`);
     expect(summary.params).toEqual(count.params);
   });
 
@@ -163,7 +173,7 @@ describe('the list', () => {
     expect(page.text).toMatch(/a\.started_at DESC, a\.id DESC\s+LIMIT/);
     expect(count.text).toMatch(/CASE WHEN a\.is_resolved THEN 'resolved' WHEN a\.ended_at IS NULL THEN 'on' ELSE 'cleared' END\)::text = ANY\(\$2::text\[\]\)/);
     expect(count.text).toMatch(/ILIKE \$3/);
-    expect(count.text).toMatch(/CASE WHEN UPPER\(a\.severity\) = 'CRITICAL' THEN 'CRITICAL' ELSE 'NORMAL' END\)::text = ANY\(\$4::text\[\]\)/);
+    expect(count.text).toContain(`CASE WHEN ${critical} THEN 'CRITICAL' ELSE 'NORMAL' END)::text = ANY($4::text[])`);
     expect(count.params.slice(1)).toEqual([['on', 'cleared'], '%atc%', ['CRITICAL']]);
     // the switch's counts: the header's filters, but not severity — and no parameter it does not use
     const summary = mockDb.calls().find(c => /AS still_on/.test(c.text));

@@ -18,14 +18,18 @@ const INFO_WORDS     = ['INFO', 'INFORMATION', 'INFORMATIONAL', 'LOW', 'MESSAGE'
 
 const list = words => words.map(w => `'${w}'`).join(', ');
 
+function isCriticalSeverity(column = 'severity') {
+  return `UPPER(${column}) IN (${list(CRITICAL_WORDS)})`;
+}
+
 /** SQL CASE giving CRITICAL / NON_CRITICAL / INFORMATION for a severity column. */
 function severityClass(column = 'severity') {
   return `
   CASE
-    WHEN UPPER(${column}) IN (${list(CRITICAL_WORDS)}) THEN 'CRITICAL'
+    WHEN ${isCriticalSeverity(column)} THEN 'CRITICAL'
     WHEN UPPER(${column}) IN (${list(INFO_WORDS)})     THEN 'INFORMATION'
     ELSE 'NON_CRITICAL'
   END`;
 }
 
-module.exports = { severityClass, CRITICAL_WORDS, INFO_WORDS };
+module.exports = { severityClass, isCriticalSeverity, CRITICAL_WORDS, INFO_WORDS };

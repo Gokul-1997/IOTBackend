@@ -73,6 +73,8 @@ test.each([
   ['post', '/periodic/schedules', ['page:analytics-periodic:view', 'page:maintenance:edit']],
   ['delete', '/periodic/schedules/12', ['page:analytics-periodic:view', 'page:analytics-periodic:edit']],
   ['post', '/periodic/run', ['page:analytics-periodic:view', 'page:analytics-periodic:edit']],
+  ['get', '/preventive/breakdowns', ['page:analytics-periodic:view']],
+  ['get', '/preventive/breakdowns?count=true', ['page:analytics-periodic:view']],
   ['get', '/preventive/thresholds', ['page:analytics-preventive:view']],
   ['post', '/preventive/thresholds', ['page:analytics-preventive:view', 'page:analytics-preventive:rules', 'page:maintenance:edit']],
   ['delete', '/preventive/thresholds/12', ['page:analytics-preventive:view', 'page:analytics-preventive:rules', 'page:analytics-preventive:edit']]

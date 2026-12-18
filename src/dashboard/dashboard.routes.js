@@ -36,6 +36,7 @@ router.get('/maintenance', auth, view('maintenance'), ctrl.maintenance);
 
 /* Phase 2 · Screen 3 — Preventive Maintenance */
 router.get('/preventive', auth, view('preventive'), ctrl.preventive);
+router.get('/preventive/breakdowns', auth, view('preventive'), ctrl.breakdowns);
 
 const ruleView = [auth, view('preventive'), scheduleAction('preventive', 'rules')];
 router.get('/preventive/thresholds',        ...ruleView, ctrl.listThresholds);

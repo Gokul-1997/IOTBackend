@@ -38,6 +38,49 @@ const byText = re => calls().find(c => re.test(c.text));
 
 beforeEach(() => resetDb());
 
+describe('current breakdowns', () => {
+  test('the count and table group the same machine issues within the authorized plant', async () => {
+    const scope = require('../../src/lib/read-scope');
+    mockDb.queueResponse({ rows: [{ total: 1 }] }, { rows: [
+      { total: 1, machine_id: 5, ticket_count: 2, alarm_count: 3 }
+    ] });
+    await scope.run({ company_id: 4, plant_id: 8, roles: ['SUPERVISOR'] }, async () => {
+      const query = { machine_id: '5', plant_id: '9', company_id: '12' };
+      expect(await svc.getBreakdowns(req({ ...query, count: 'true' }))).toEqual({ total: 1 });
+      expect(await svc.getBreakdowns(req(query))).toEqual({
+        total: 1, page: 1, totalPages: 1, limit: 10,
+        data: [{ machine_id: 5, ticket_count: 2, alarm_count: 3 }]
+      });
+    });
+    const [count, list] = calls();
+    expect(count.params).toEqual([4, 5]);
+    expect(list.params).toEqual([4, 5, 10, 0]);
+    for (const { text } of calls()) {
+      expect(text).toContain('t.company_id = $1 AND t.machine_id = $2');
+      expect(text).toContain('a.company_id = $1 AND a.machine_id = $2');
+      expect(text).toContain("t.status IN ('OPEN', 'ASSIGNED', 'IN_PROGRESS')");
+      expect(text).toContain("t.issue_type <> 'PERIODIC'");
+      expect(text).toContain('a.ended_at IS NULL');
+      expect(text).not.toContain('a.is_resolved');
+      expect(text).toContain('GROUP BY m.id, m.machine_serial_no');
+      expect(text).toContain('authorized_machine.company_id = 4 AND authorized_machine.plant_id = 8');
+    }
+  });
+
+  test('a page that disappears after a repair still carries the actual total', async () => {
+    mockDb.queueResponse({ rows: [{ total: 0, machine_id: null }] });
+    expect(await svc.getBreakdowns(req({ page: 2, limit: 200 }))).toEqual({
+      total: 0, page: 2, limit: 100, totalPages: 1, data: []
+    });
+    expect(calls()[0].params).toEqual([4, 100, 100]);
+  });
+
+  test('invalid machine filters fail before reading any data', async () => {
+    await expect(svc.getBreakdowns(req({ machine_id: 'bad' }))).rejects.toMatchObject({ status: 400 });
+    expect(calls()).toHaveLength(0);
+  });
+});
+
 describe('every query binds exactly the parameters it references', () => {
   const highest = sql => Math.max(0, ...[...String(sql).matchAll(/\$(\d+)/g)].map(m => Number(m[1])));
 
